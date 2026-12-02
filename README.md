@@ -14,11 +14,25 @@ Model weights are published under the [Tsotchke Corporation organization on Hugg
 
 The [`glc-uni-runtime/`](glc-uni-runtime/) directory provides the standalone C17, CUDA, HIP, and Eshkol v1.4.0 decode runtime for unified GeoRefine containers (`.glcu`, header `GLC-UNI1`) and mixed-precision tensors. It compiles with `-Wall -Wextra -Werror` and requires no Python runtime for weight or key-value (KV) cache decoding.
 
+- [Runtime source and CMake build guide](glc-uni-runtime/README.md)
+- [v1.2.0 release guide and Selenite tier definitions](docs/glc-uni-v1.2.0-release.md)
+- [Selenite-Qwen3.8-27B-Facet verification receipts](proofs/selenite-qwen38-27b-facet/)
+
+Summary of verified runtime and reference artifact measurements:
+
+- **Reference multimodal archive (`Selenite-Qwen3.8-27B-Facet`):** Derived from `Qwen/Qwen3.8-27B` (`1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`), the `.glcu` archive measures `20,943,842,243 bytes` (`20.944 GB`) against `54,713,457,120 bytes` (`54.713 GB`) in BF16 (`2.6124x` smaller, `5.47 bits per weight`). Roundtrip verification matched `1,184 of 1,184` tensors bit-exact in `640.24 seconds`, including all `333 of 333` `model.visual.*` vision-tower tensors, and `63 of 63` evaluated layers passed the pre-registered FP32 sparse autoencoder (SAE) preservation gate (`L1` through `L63 >= 0.975`, `L64` telemetry).
 - **Container and weight decode:** `glc_uni_core` parses and verifies `.glcu` archives and decodes block-width 16 (`BW16`) and `mixed128` weight blocks on CPU, while `glc_uni_cuda` and `glc_mixed128_gpu` provide the matching CUDA and HIP matrix-vector kernels. On an NVIDIA A100 GPU, the `bw16_gsr64` four-warp vectorized GEMV kernel measured `0.1034 ms`, which is `1.37x` faster than cuBLAS BF16 on the same geometry.
 - **Compressed KV-cache decode:** `glc_kv_cache` implements group-32 mixed-precision KV quantization and fused grouped-query attention (GQA) flash-decode in C17 and CUDA. On `Qwen3.8-27B` GQA geometry (`24` query heads, `4` KV heads, head dimension `256`), `K4/V4` measured `0.99175` cosine similarity against FP32 attention (`3.58e-7` maximum fused error) while reducing 262K-context KV storage by `3.56x` (`17.18 GB` to `4.83 GB`).
 - **Gated DeltaNet and Eshkol FFI:** `glc_uni_bidec_gdn` provides bidirectional CUDA decode for Gated DeltaNet layers, and `glc_uni_eshkol` exposes zero-Python C17 FFI entry points (`eshkol_glc_mixed128_linear_f64` and `eshkol_glc_mixed128_embedding_f64`) for Eshkol v1.4.0.
 
-See [`glc-uni-runtime/README.md`](glc-uni-runtime/README.md) for CMake targets, build commands, and verification details.
+### Selenite Release Tiers
+
+Tsotchke Corporation publishes compressed models under the naming convention `Selenite-{Parent}-{Tier}`:
+
+- `Clear`: Bit-exact lossless restoration of the parent model.
+- `Facet`: `63 of 63` FP32 SAE-certified and formally witnessed compression.
+- `Focal`: Compact, surgically weakpoint-repaired, and constitutionally aligned checkpoint targeting local and edge hardware.
+- `Prism`: Native non-Euclidean mixed-curvature `qLLM` architecture.
 
 ## Context codec v2 (Linux CUDA)
 
