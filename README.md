@@ -7,10 +7,34 @@ The Qwen model weights retain their upstream license and attribution.
 
 GeoRefine TBE stores pretrained BF16 weights in a reversible encoded format
 and serves them without keeping a dense copy of every coded weight resident.
-This repository contains the Apache-2.0 codec, runtime, verifier, and tests.
-Model weights live in the [Tsotchke Corporation Qwen3.8-27B TBE model repository](https://huggingface.co/Tsotchke-Corporation/Qwen3.8-27B-GeoRefine-TBE).
+This repository contains the Apache-2.0 codec, native decode runtime, verifier, and tests.
+Model weights are published under the [Tsotchke Corporation organization on Hugging Face](https://huggingface.co/Tsotchke-Corporation), including [Qwen3.8-27B-GeoRefine-TBE](https://huggingface.co/Tsotchke-Corporation/Qwen3.8-27B-GeoRefine-TBE) and [Qwen3.8-27B-GeoRefine-Context](https://huggingface.co/Tsotchke-Corporation/Qwen3.8-27B-GeoRefine-Context).
 
-## Context codec v2 — Linux CUDA
+## Unified GLC-UNI1 Decode Runtime (C17, CUDA, HIP, and Eshkol)
+
+The [`glc-uni-runtime/`](glc-uni-runtime/) directory provides the standalone C17, CUDA, HIP, and Eshkol v1.4.0 decode runtime for unified GeoRefine containers (`.glcu`, header `GLC-UNI1`) and mixed-precision tensors. It compiles with `-Wall -Wextra -Werror` and requires no Python runtime for weight or key-value (KV) cache decoding.
+
+- [Runtime source and CMake build guide](glc-uni-runtime/README.md)
+- [v1.2.0 release guide and Selenite tier definitions](docs/glc-uni-v1.2.0-release.md)
+- [Selenite-Qwen3.8-27B-Facet verification receipts](proofs/selenite-qwen38-27b-facet/)
+
+Summary of verified runtime and reference artifact measurements:
+
+- **Reference multimodal archive (`Selenite-Qwen3.8-27B-Facet`):** Derived from `Qwen/Qwen3.8-27B` (`1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`), the `.glcu` archive measures `20,943,842,243 bytes` (`20.944 GB`) against `54,713,457,120 bytes` (`54.713 GB`) in BF16 (`2.6124x` smaller, `5.47 bits per weight`). Roundtrip verification matched `1,184 of 1,184` tensors bit-exact in `640.24 seconds`, including all `333 of 333` `model.visual.*` vision-tower tensors, and `63 of 63` evaluated layers passed the pre-registered FP32 sparse autoencoder (SAE) preservation gate (`L1` through `L63 >= 0.975`, `L64` telemetry).
+- **Container and weight decode:** `glc_uni_core` parses and verifies `.glcu` archives and decodes block-width 16 (`BW16`) and `mixed128` weight blocks on CPU, while `glc_uni_cuda` and `glc_mixed128_gpu` provide the matching CUDA and HIP matrix-vector kernels. On an NVIDIA A100 GPU, the `bw16_gsr64` four-warp vectorized GEMV kernel measured `0.1034 ms`, which is `1.37x` faster than cuBLAS BF16 on the same geometry.
+- **Compressed KV-cache decode:** `glc_kv_cache` implements group-32 mixed-precision KV quantization and fused grouped-query attention (GQA) flash-decode in C17 and CUDA. On `Qwen3.8-27B` GQA geometry (`24` query heads, `4` KV heads, head dimension `256`), `K4/V4` measured `0.99175` cosine similarity against FP32 attention (`3.58e-7` maximum fused error) while reducing 262K-context KV storage by `3.56x` (`17.18 GB` to `4.83 GB`).
+- **Gated DeltaNet and Eshkol FFI:** `glc_uni_bidec_gdn` provides bidirectional CUDA decode for Gated DeltaNet layers, and `glc_uni_eshkol` exposes zero-Python C17 FFI entry points (`eshkol_glc_mixed128_linear_f64` and `eshkol_glc_mixed128_embedding_f64`) for Eshkol v1.4.0.
+
+### Selenite Release Tiers
+
+Tsotchke Corporation publishes compressed models under the naming convention `Selenite-{Parent}-{Tier}`:
+
+- `Clear`: Bit-exact lossless restoration of the parent model.
+- `Facet`: `63 of 63` FP32 SAE-certified and formally witnessed compression.
+- `Focal`: Compact, surgically weakpoint-repaired, and constitutionally aligned checkpoint targeting local and edge hardware.
+- `Prism`: Native non-Euclidean mixed-curvature `qLLM` architecture.
+
+## Context codec v2 (Linux CUDA)
 
 The complete Qwen3.8-27B reference/package storage ratio is **1.530696×**, retaining BF16 weights without quantization/pruning. The matched Linux runtime distribution is `georefine-context-fast-runtime` **0.1.1+cu129**.
 
@@ -19,7 +43,7 @@ The complete Qwen3.8-27B reference/package storage ratio is **1.530696×**, reta
 - [Measured Linux evidence](proofs/context-linux-v2/summary.json)
 - [Model weights and runtime downloads](https://huggingface.co/Tsotchke-Corporation/Qwen3.8-27B-GeoRefine-Context/tree/v2-linux-20261101)
 
-Blackwell96 measured token-generation decode ratios are **1.21×/1.42×** at64/128users; end-to-end aggregate ratios are **1.23×/1.34×** versus same-engine BF16. Candidate naturalMTP is enabled and referenceMTP disabled. These are combined serving measurements, not isolatedcodec-only speedups. A100resident-worker results and slowcold-start/observer limitations are disclosed in the evidence. Metal/Windows are unqualified.
+Blackwell96 measured token-generation decode ratios are **1.21×/1.42×** at 64/128 users; end-to-end aggregate ratios are **1.23×/1.34×** versus same-engine BF16. Candidate natural MTP is enabled and reference MTP disabled. These are combined serving measurements, not isolated codec-only speedups. A100 resident-worker results and slow cold-start/observer limitations are disclosed in the evidence. Metal/Windows are unqualified.
 
 The earlier TBE1.x API/artifacts below remain available.
 
@@ -55,6 +79,8 @@ different performance contract from `FastSession`.
 
 | Path | Distribution | Purpose |
 |---|---|---|
+| [`glc-uni-runtime/`](glc-uni-runtime/) | `glc_uni_core` / `glc_uni_cuda` | Standalone C17, CUDA, HIP, and Eshkol v1.4.0 decode runtime for `.glcu` (`GLC-UNI1`), `BW16`, `mixed128`, `GDN`, and compressed GLC KV-cache |
+| [`context-runtime/`](context-runtime/) | `georefine-context-fast-runtime` 0.1.1+cu129 | Linux CUDA context codec v2 source and reproducible build |
 | [`release/`](release/) | `glc-loader` 1.1.1 | Portable TBE loader, CUDA FastSession, CPU reference, model tooling |
 | [`release/georefine-verify/`](release/georefine-verify/) | `georefine-verify` 1.1.2 | Independent CPU bit-exact verifier and BF16 exporter |
 
