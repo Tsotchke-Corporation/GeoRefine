@@ -7,9 +7,23 @@
  *   - glc_kv_gpu_flash_decode_gqa_bf16: 1 block per query head, warp-parallel Q*K^T dot over
  *     compressed K4 in registers + online softmax + V4/V2 register accumulation.
  */
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  #include <hip/hip_fp16.h>
+  #include <hip/hip_runtime.h>
+  #define GLC_KV_STREAM_T hipStream_t
+  #define GLC_KV_SHFL_XOR(v, o)  __shfl_xor((v), (o), 32)
+  #define GLC_KV_SHFL_DOWN(v, o) __shfl_down((v), (o), 32)
+  #define GLC_KV_LAST_ERR()      hipGetLastError()
+  #define GLC_KV_SUCCESS         hipSuccess
+#else
+  #include <cuda_fp16.h>
+  #include <cuda_runtime.h>
+  #define GLC_KV_STREAM_T cudaStream_t
+  #define GLC_KV_SHFL_XOR(v, o)  __shfl_xor_sync(0xFFFFFFFFu, (v), (o))
+  #define GLC_KV_SHFL_DOWN(v, o) GLC_KV_SHFL_DOWN((v), (o))
+  #define GLC_KV_LAST_ERR()      cudaGetLastError()
+  #define GLC_KV_SUCCESS         cudaSuccess
+#endif
 #include <math.h>
 #include <stdint.h>
 
@@ -17,10 +31,21 @@
 
 namespace {
 
+__device__ __forceinline__ float kv_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t)b << 16);
+}
+
+__device__ __forceinline__ uint16_t kv_f32_to_bf16(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
 __device__ __forceinline__ float warp_reduce_max(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+        v = fmaxf(v, GLC_KV_SHFL_XOR(v, offset));
     }
     return v;
 }
@@ -28,13 +53,13 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 __device__ __forceinline__ float warp_reduce_sum(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
+        v += GLC_KV_SHFL_XOR(v, offset);
     }
     return v;
 }
 
 __global__ void k_glc_kv_quantize_group32_bf16(
-    const __nv_bfloat16 *__restrict__ src,
+    const uint16_t *__restrict__ src,
     uint8_t *__restrict__ dst_packed,
     __half *__restrict__ dst_scales,
     uint32_t n_groups_total,
@@ -44,7 +69,7 @@ __global__ void k_glc_kv_quantize_group32_bf16(
     const uint32_t lane = threadIdx.x & 31u;
     if (g >= n_groups_total) return;
 
-    const float x = __bfloat162float(src[(size_t)g * 32u + lane]);
+    const float x = kv_bf16_to_f32(src[(size_t)g * 32u + lane]);
     const float amax = warp_reduce_max(fabsf(x));
     const float qmax = (bits == 4u) ? 7.0f : 1.0f;
     const float scale_raw = (amax > 1e-12f) ? (amax / qmax) : 1.0f;
@@ -57,7 +82,7 @@ __global__ void k_glc_kv_quantize_group32_bf16(
     if (bits == 4u) {
         int q = __float2int_rn(x * inv);
         q = max(-7, min(7, q));
-        int q_pair = __shfl_down_sync(0xFFFFFFFFu, q, 1);
+        int q_pair = GLC_KV_SHFL_DOWN(q, 1);
         if ((lane & 1u) == 0u) {
             uint8_t b = (uint8_t)(((q + 8) & 0x0F) | (((q_pair + 8) & 0x0F) << 4));
             dst_packed[(size_t)g * 16u + (lane >> 1)] = b;
@@ -65,9 +90,9 @@ __global__ void k_glc_kv_quantize_group32_bf16(
     } else {
         int q = __float2int_rn(x * inv);
         q = max(-1, min(1, q));
-        int q1 = __shfl_down_sync(0xFFFFFFFFu, q, 1);
-        int q2 = __shfl_down_sync(0xFFFFFFFFu, q, 2);
-        int q3 = __shfl_down_sync(0xFFFFFFFFu, q, 3);
+        int q1 = GLC_KV_SHFL_DOWN(q, 1);
+        int q2 = GLC_KV_SHFL_DOWN(q, 2);
+        int q3 = GLC_KV_SHFL_DOWN(q, 3);
         if ((lane & 3u) == 0u) {
             uint8_t b = (uint8_t)(
                 ((q + 1) & 0x03) |
@@ -86,12 +111,12 @@ __global__ void k_glc_kv_quantize_group32_bf16(
  * Each thread owns 1 dimension d of the query head and accumulates output in registers.
  */
 __global__ void k_glc_kv_flash_decode_gqa_bf16(
-    const __nv_bfloat16 *__restrict__ q_bf16,
+    const uint16_t *__restrict__ q_bf16,
     const uint8_t *__restrict__ k_packed,
     const __half *__restrict__ k_scales,
     const uint8_t *__restrict__ v_packed,
     const __half *__restrict__ v_scales,
-    __nv_bfloat16 *__restrict__ out_bf16,
+    uint16_t *__restrict__ out_bf16,
     uint32_t n_q_heads,
     uint32_t n_kv_heads,
     uint32_t seq_len,
@@ -112,7 +137,7 @@ __global__ void k_glc_kv_flash_decode_gqa_bf16(
     const size_t k_vec_bytes = (size_t)(head_dim >> 1);
     const size_t v_vec_bytes = (v_bits == 4u) ? (size_t)(head_dim >> 1) : (size_t)(head_dim >> 2);
 
-    const float q_val = __bfloat162float(q_bf16[(size_t)qh * head_dim + d]);
+    const float q_val = kv_bf16_to_f32(q_bf16[(size_t)qh * head_dim + d]);
     float acc = 0.0f;
     float m_max = -1e30f;
     float l_sum = 0.0f;
@@ -158,7 +183,7 @@ __global__ void k_glc_kv_flash_decode_gqa_bf16(
     }
 
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    out_bf16[(size_t)qh * head_dim + d] = __float2bfloat16(acc * inv_l);
+    out_bf16[(size_t)qh * head_dim + d] = kv_f32_to_bf16(acc * inv_l);
 }
 
 }  // namespace
@@ -182,14 +207,14 @@ GLC_UNI_API int glc_kv_gpu_quantize_bf16(
     const uint32_t n_groups_total = n_vecs * (head_dim / GLC_KV_GROUP_SIZE);
     const uint32_t warps_per_block = 4u;
     const uint32_t blocks = (n_groups_total + warps_per_block - 1u) / warps_per_block;
-    k_glc_kv_quantize_group32_bf16<<<blocks, warps_per_block * 32u, 0, (cudaStream_t)stream>>>(
-        static_cast<const __nv_bfloat16 *>(d_src_bf16),
+    k_glc_kv_quantize_group32_bf16<<<blocks, warps_per_block * 32u, 0, (GLC_KV_STREAM_T)stream>>>(
+        static_cast<const uint16_t *>(d_src_bf16),
         static_cast<uint8_t *>(d_dst_packed),
         static_cast<__half *>(d_dst_scales_f16),
         n_groups_total,
         bits
     );
-    return (cudaGetLastError() == cudaSuccess) ? GLC_UNI_OK : GLC_UNI_ERR_INTERNAL;
+    return (GLC_KV_LAST_ERR() == GLC_KV_SUCCESS) ? GLC_UNI_OK : GLC_UNI_ERR_INTERNAL;
 }
 
 GLC_UNI_API int glc_kv_gpu_flash_decode_gqa_bf16(
@@ -218,13 +243,13 @@ GLC_UNI_API int glc_kv_gpu_flash_decode_gqa_bf16(
     }
     if (v_bits != 4u && v_bits != 2u) return GLC_UNI_ERR_INVALID_ARG;
 
-    k_glc_kv_flash_decode_gqa_bf16<<<n_q_heads, head_dim, 0, (cudaStream_t)stream>>>(
-        static_cast<const __nv_bfloat16 *>(d_q_bf16),
+    k_glc_kv_flash_decode_gqa_bf16<<<n_q_heads, head_dim, 0, (GLC_KV_STREAM_T)stream>>>(
+        static_cast<const uint16_t *>(d_q_bf16),
         static_cast<const uint8_t *>(d_k_packed),
         static_cast<const __half *>(d_k_scales_f16),
         static_cast<const uint8_t *>(d_v_packed),
         static_cast<const __half *>(d_v_scales_f16),
-        static_cast<__nv_bfloat16 *>(d_out_bf16),
+        static_cast<uint16_t *>(d_out_bf16),
         n_q_heads,
         n_kv_heads,
         seq_len,
@@ -232,7 +257,7 @@ GLC_UNI_API int glc_kv_gpu_flash_decode_gqa_bf16(
         v_bits,
         sm_scale
     );
-    return (cudaGetLastError() == cudaSuccess) ? GLC_UNI_OK : GLC_UNI_ERR_INTERNAL;
+    return (GLC_KV_LAST_ERR() == GLC_KV_SUCCESS) ? GLC_UNI_OK : GLC_UNI_ERR_INTERNAL;
 }
 
 }  // extern "C"

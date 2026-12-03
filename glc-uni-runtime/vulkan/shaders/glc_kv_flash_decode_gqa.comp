@@ -1,0 +1,106 @@
+#version 450
+/*
+ * GLC-KV Vulkan Compute Fused GQA M=1 Flash-Decode over compressed K4 + V4/V2 cache.
+ * Launch: workgroups = (n_q_heads, 1, 1), local_size_x = 256 (supports head_dim <= 256).
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf        { float q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer KPackedBuf  { uint k_packed_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer KScalesBuf  { uint k_scales_u32[]; };
+layout(std430, set = 0, binding = 3) readonly buffer VPackedBuf  { uint v_packed_u32[]; };
+layout(std430, set = 0, binding = 4) readonly buffer VScalesBuf  { uint v_scales_u32[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer OutBuf     { float out_f32[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint seq_len;
+    uint head_dim;
+    uint v_bits;
+    float sm_scale;
+} pc;
+
+shared float s_dot[256];
+
+uint read_u8(uint word, uint byte_lane) {
+    return (word >> (byte_lane * 8u)) & 0xFFu;
+}
+
+float read_f16_k(uint idx) {
+    uint word = k_scales_u32[idx >> 1];
+    vec2 h = unpackHalf2x16(word);
+    return ((idx & 1u) == 0u) ? h.x : h.y;
+}
+
+float read_f16_v(uint idx) {
+    uint word = v_scales_u32[idx >> 1];
+    vec2 h = unpackHalf2x16(word);
+    return ((idx & 1u) == 0u) ? h.x : h.y;
+}
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint d  = gl_LocalInvocationID.x;
+    bool active_lane = (qh < pc.n_q_heads) && (d < pc.head_dim);
+
+    uint gqa_ratio = pc.n_q_heads / pc.n_kv_heads;
+    uint kvh = qh / gqa_ratio;
+    uint n_groups = pc.head_dim >> 5;
+    uint grp = d >> 5;
+    uint lane = d & 31u;
+    uint k_vec_bytes = pc.head_dim >> 1;
+    uint v_vec_bytes = (pc.v_bits == 4u) ? (pc.head_dim >> 1) : (pc.head_dim >> 2);
+
+    float q_val = active_lane ? q[qh * pc.head_dim + d] : 0.0;
+    float acc = 0.0;
+    float m_max = -1e30;
+    float l_sum = 0.0;
+
+    for (uint t = 0u; t < pc.seq_len; ++t) {
+        uint slot = t * pc.n_kv_heads + kvh;
+        float prod = 0.0;
+        if (active_lane) {
+            uint kb_idx = slot * k_vec_bytes + grp * 16u + (lane >> 1);
+            uint kb = read_u8(k_packed_u32[kb_idx >> 2], kb_idx & 3u);
+            int kq = int(((lane & 1u) != 0u) ? ((kb >> 4) & 0x0Fu) : (kb & 0x0Fu)) - 8;
+            float ks = read_f16_k(slot * n_groups + grp);
+            prod = q_val * (float(kq) * ks);
+        }
+
+        s_dot[d] = prod;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (d < s) s_dot[d] += s_dot[d + s];
+            barrier();
+        }
+
+        float score = s_dot[0] * pc.sm_scale;
+        float m_new = max(m_max, score);
+        float alpha = exp(m_max - m_new);
+        float beta  = exp(score - m_new);
+        l_sum = l_sum * alpha + beta;
+
+        if (active_lane) {
+            float vs = read_f16_v(slot * n_groups + grp);
+            int vq = 0;
+            if (pc.v_bits == 4u) {
+                uint vb_idx = slot * v_vec_bytes + grp * 16u + (lane >> 1);
+                uint vb = read_u8(v_packed_u32[vb_idx >> 2], vb_idx & 3u);
+                vq = int(((lane & 1u) != 0u) ? ((vb >> 4) & 0x0Fu) : (vb & 0x0Fu)) - 8;
+            } else {
+                uint vb_idx = slot * v_vec_bytes + grp * 8u + (lane >> 2);
+                uint vb = read_u8(v_packed_u32[vb_idx >> 2], vb_idx & 3u);
+                vq = int((vb >> (2u * (lane & 3u))) & 0x03u) - 1;
+            }
+            acc = acc * alpha + (float(vq) * vs) * beta;
+        }
+        m_max = m_new;
+        barrier();
+    }
+
+    if (active_lane) {
+        float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+        out_f32[qh * pc.head_dim + d] = acc * inv_l;
+    }
+}
