@@ -1,6 +1,6 @@
 # GLC-UNI1 Native Decode Runtime
 
-`glc-uni-runtime` is the standalone C17, CUDA, AMD ROCm/HIP, Vulkan 1.1 Compute, and Eshkol v1.4.0 decode runtime for GeoRefine unified containers (`.glcu`, header `GLC-UNI1`) and mixed-precision tensor formats. The library decodes compressed model weights and key-value (KV) caches without requiring a Python runtime or keeping dense BF16 weight copies resident in memory.
+`glc-uni-runtime` is the standalone C17, CUDA, AMD ROCm/HIP, Vulkan 1.1 Compute, Apple Metal, and Eshkol v1.4.0 decode runtime for GeoRefine unified containers (`.glcu`, header `GLC-UNI1`) and mixed-precision tensor formats. The library decodes compressed model weights and key-value (KV) caches without requiring a Python runtime or keeping dense BF16 weight copies resident in memory.
 
 ## Components
 
@@ -17,7 +17,9 @@
 | `vulkan/glc_uni_vulkan.h`, `vulkan/glc_uni_vulkan.c` | Vendor-agnostic Vulkan 1.1 Compute runtime targeting Intel (Arc, Iris Xe, Battlemage), AMD (Linux and Windows), NVIDIA, and Apple Silicon (MoltenVK) |
 | `vulkan/shaders/*.comp` | GLSL 450 compute shaders for `bw16_gsr64_gemv`, `bw16_huff_gsr64_gemv`, `glc_kv_flash_decode_gqa`, and `mixed128_gemv` |
 | `vulkan/tests/test_vulkan_parity.c` | End-to-end Vulkan Compute numerical parity test suite against C17 reference decoders |
-| `CMakeLists.txt` | CMake build configuration for CPU, CUDA, AMD ROCm/HIP, and Vulkan 1.1 Compute targets |
+| `metal/glc_uni_metal.h`, `metal/glc_uni_metal.mm`, `metal/glc_uni_metal.metal` | Native Apple Silicon Metal compute runtime and MSL shaders for `bw16_gsr64_gemv`, `bw16_huff_gsr64_gemv`, `glc_kv_flash_decode_gqa`, and `mixed128_gemv` |
+| `metal/tests/test_metal_parity.c` | End-to-end Apple Metal numerical parity test suite against C17 reference decoders |
+| `CMakeLists.txt` | CMake build configuration for CPU, CUDA, AMD ROCm/HIP, Vulkan 1.1 Compute, and Apple Metal targets |
 
 ## Build Instructions
 
@@ -77,12 +79,24 @@ cmake --build build-glc-uni-vulkan -j
 
 Enabling `GLC_UNI_BUILD_VULKAN=ON` compiles all four GLSL 450 compute shaders (`bw16_gsr64_gemv`, `bw16_huff_gsr64_gemv`, `glc_kv_flash_decode_gqa`, and `mixed128_gemv`) to embedded SPIR-V via `glslangValidator`, builds `libglc_uni_vulkan`, and builds `glc_uni_vulkan_parity_test`. The shaders use portable 32-bit storage-buffer loads and shared-memory reductions with no vendor-specific extensions, running on Intel Arc and Iris Xe GPUs, AMD Radeon and Instinct GPUs, NVIDIA GPUs, and Apple Silicon via MoltenVK.
 
+### Native Apple Silicon Metal Library (macOS)
+
+```bash
+cmake -S glc-uni-runtime -B build-glc-uni-metal \
+  -DGLC_UNI_BUILD_METAL=ON
+cmake --build build-glc-uni-metal -j
+./build-glc-uni-metal/glc_uni_metal_parity_test
+```
+
+Enabling `GLC_UNI_BUILD_METAL=ON` on macOS embeds `metal/glc_uni_metal.metal` (using native `simd_sum` hardware reductions and unified `MTLResourceStorageModeShared` memory), builds `libglc_uni_metal.dylib`, and builds `glc_uni_metal_parity_test`.
+
 ## Measured Kernel Verification
 
 - **BW16 CUDA decode (`bw16_gsr64`):** On an NVIDIA A100 GPU, the four-warp vectorized GEMV kernel measured `0.1034 ms` against cuBLAS BF16 on the same matrix geometry, corresponding to a `1.37x` speedup.
 - **GLC KV-cache fused GQA decode (`glc_kv_cache`):** On `Qwen3.8-27B` GQA geometry (`24` query heads, `4` KV heads, head dimension `256`), `K4/V4` quantization measured a maximum fused error of `3.58e-7` relative to dequantized reference decode and a cosine similarity of `0.99175` against FP32 attention, reducing 262K-context KV storage by `3.56x` (`17.18 GB` to `4.83 GB`). Under `K4/V2`, maximum fused error measured `3.87e-7`.
 - **AMD ROCm / HIP build verification:** All four GPU source files (`glc_uni_kernels.cu`, `glc_kv_cache.cu`, `glc_uni_bidec_gdn.cu`, and `glc_mixed128.cu`) compiled and linked into shared libraries (`libglc_uni_hip.so`, `libglc_uni_bidec_gdn.so`, `libglc_mixed128_gpu.so`) via `hipcc` for both `gfx90a` (CDNA wave64) and `gfx1030` (RDNA wave32).
 - **Vulkan 1.1 Compute parity (`glc_uni_vulkan_parity_test`):** Executed end-to-end on Vulkan 1.3 (`llvmpipe` LLVM 15.0.6) against C17 reference implementations with `4/4 PASS`: `bw16_gsr64_gemv` (`max_abs_err = 4.768e-7`), `bw16_huff_gsr64_gemv` (`max_abs_err = 9.537e-7`), `glc_kv_flash_decode_gqa` (`max_abs_err = 7.451e-8`), and `mixed128_gemv` modes 0/1/2 (`max_abs_err = 5.960e-7`).
+- **Apple Silicon Metal parity (`glc_uni_metal_parity_test`):** Executed end-to-end on physical `Apple M2 Ultra` (`144.0 GiB` unified working set) against C17 reference implementations with `4/4 PASS`: `bw16_gsr64_gemv` (`max_abs_err = 4.768e-7`), `bw16_huff_gsr64_gemv` (`max_abs_err = 4.768e-7`), `glc_kv_flash_decode_gqa` (`max_abs_err = 5.960e-8`), and `mixed128_gemv` modes 0/1/2 (`max_abs_err = 7.153e-7`).
 - **Eshkol v1.4.0 FFI (`glc_uni_eshkol`):** Host verification of `eshkol_glc_mixed128_linear_f64` measured a maximum absolute error of `3.81e-6`, and `eshkol_glc_mixed128_embedding_f64` measured `0.0` error against the reference decoder.
 
 ## License
