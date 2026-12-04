@@ -4,7 +4,7 @@ GeoRefine Context codec v2 (`bitexact-predictive-context-package-v1`, `BCTX`/`PP
 
 - Model and published runtime: [Selenite-Qwen3.8-27B-Clear (`v2-linux-20261101`)](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear/tree/v2-linux-20261101) (formerly `Qwen3.8-27B-GeoRefine-Context`)
 - Abliterated Clear-tier package: [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear) (formerly `Qwen3.8-27B-GeoRefine-Context-abliterated`)
-- Qwen4 MoE Clear-tier package: [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear) (`1.524513x`, `74,549,622,251 bytes`, `1,466/1,466` tensors verified bit-exact; fits on 1x 96 GB GPU vs 105.85 GiB BF16 parent; Blackwell BI-GEMM component decode measured 94.4 tok/s at M=1 to 8,026.3 tok/s aggregate at M=128, 1.1816x faster than cuBLAS BF16 on lm_head, 7/7 matrix classes 100% bit-exact)
+- Qwen4 MoE Clear-tier package: [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear) (`1.524513x`, `74,549,622,251 bytes`, `1,466/1,466` tensors verified bit-exact; fits on 1x 96 GB GPU vs 105.85 GiB BF16 parent; Blackwell BI-GEMM component decode measured 94.4 tok/s at M=1 to 8,026.3 tok/s aggregate at M=128, 1.277x faster than cuBLAS BF16 on lm_head, 2.532x faster on 9-slot fused MoE down_proj, 2.247x faster on 9-slot fused MoE gate_up, 7/7 matrix classes faster than cuBLAS BF16 and 100% bit-exact)
 - Python distribution: `georefine-context-fast-runtime` `0.1.1+cu129`
 - Codec source: [`context-runtime/`](../context-runtime/)
 - Measured scope: [`summary.json`](../proofs/context-linux-v2/summary.json)
@@ -75,3 +75,15 @@ Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB, `sm_120`, CUD
 | `mlp.shared.down` | `2048 x 512` | **100% exact** | **12.26 us** vs 12.73 us | **1.039x faster** | **171.1 GB/s** |
 
 Receipt: `docs/qwen4_35b_a3b_clear_v3_blackwell_bench.json`.
+
+#### 9-Slot Fused Grouped MoE Decode (8 Routed + 1 Shared Expert in 1 Launch)
+
+Fusing the shared expert as the 9th slot of the grouped MoE launch (`bi_gemv_m1_moe_grouped_tbe2_kernel`, `__grid_constant__ BiMoEBatch`, `NW=4`, 0 bytes stack/spill, 0 differing bits vs 9 separate launches) eliminates the standalone shared-expert launch floor on cold-HBM `M = 1` decode:
+
+| Grouped MoE Op (8 Routed + 1 Shared) | Shape (`Slots x N x K`) | Bit-Exact | Cold-HBM `M = 1` (GeoRefine vs cuBLAS BF16) | Speedup vs cuBLAS | Marginal Shared Expert Cost |
+|---|---|:---:|:---:|:---:|:---:|
+| `mlp.experts+shared.down` (9x fused, `S=1`) | `9 x 2048 x 512` | **100% exact** | **28.63 us** vs 72.51 us | **2.532x faster** | **2.17 us** (5.07x faster vs 11.01 us standalone) |
+| `mlp.experts+shared.gate_up` (9x fused, `S=1`) | `9 x 1024 x 2048` | **100% exact** | **41.79 us** vs 93.91 us | **2.247x faster** | **0.73 us** vs 8x `S=2` (3.06 us at matched `S=2`, 4.77x faster vs 14.61 us standalone) |
+
+Receipt: `docs/qwen4_35b_a3b_clear_v4_moe9_blackwell_bench.json`.
+
