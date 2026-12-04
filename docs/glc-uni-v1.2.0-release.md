@@ -11,7 +11,7 @@ The runtime separates container parsing, weight decoding, KV-cache quantization,
 | `glc_uni_core` | `glc_uni_core.c`, `glc_uni_eshkol.c`, `glc_mixed128.c`, `glc_kv_cache.c` | C17 `.glcu` container parser, verifier, `BW16` and `mixed128` CPU decoders, group-32 KV-cache reference, and Eshkol v1.4.0 FFI |
 | `glc_uni_cuda` | `cuda_hip/glc_uni_kernels.cu`, `cuda_hip/glc_kv_cache.cu` | CUDA `BW16` matrix-vector decode (`bw16_gsr64`) and fused group-32 GLC KV-cache GQA flash-decode |
 | `glc_mixed128_gpu` | `cuda_hip/glc_mixed128.cu` | CUDA and HIP `mixed128` matrix-vector decode and fused SwiGLU projection kernels |
-| `glc_uni_bidec_gdn` | `cuda_hip/glc_uni_bidec_gdn.cu` | CUDA bidirectional decode kernels for Gated DeltaNet (`GDN`) layers |
+| `glc_uni_bidec_gdn` | `cuda_hip/glc_uni_bidec_gdn.cu` | CUDA bidirectional decode kernels for Gated DeltaNet (`GDN`) linear-attention layers |
 
 ## Verified Reference Artifact
 
@@ -31,12 +31,14 @@ Full receipts are stored in [`proofs/selenite-qwen38-27b-facet/`](../proofs/sele
 
 ## Selenite Release Tiers
 
-Tsotchke Corporation publishes compressed models under the naming convention `Selenite-{Parent}-{Tier}`.
+Tsotchke Corporation publishes compressed models under the naming convention `Selenite-{Parent}-{Tier}`:
 
-- `Clear`: Bit-exact lossless restoration of the parent model.
-- `Facet`: `63 of 63` FP32 SAE-certified and formally witnessed compression.
-- `Focal`: Compact, surgically weakpoint-repaired, and constitutionally aligned checkpoint targeting local and edge hardware.
+- `Clear`: Bit-exact lossless restoration of the parent model via GeoRefine Context codec v2 (`BCTX`/`PPCX`) ([Selenite-Qwen3.8-27B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear), `36.314 GB`, `1.530696x` smaller; [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear), `36.320 GB`, `1.530448x` smaller).
+- `Facet`: `63 of 63` FP32 SAE-certified and formally witnessed `.glcu` (`BW16`) compression ([Selenite-Qwen3.8-27B-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Facet), `20.944 GB`, `2.6124x` smaller).
+- `Focal`: Compact, surgically weakpoint-repaired, and constitutionally aligned checkpoint targeting local and edge hardware (`.glcu` `mixed128`).
 - `Prism`: Native non-Euclidean mixed-curvature `qLLM` architecture.
+
+The earlier TBE1.x bit-exact release remains preserved under its original name [Qwen3.8-27B-GeoRefine-TBE](https://huggingface.co/Tsotchke-Corporation/Qwen3.8-27B-GeoRefine-TBE).
 
 ## Build and Verification
 
