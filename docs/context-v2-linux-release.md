@@ -4,7 +4,7 @@ GeoRefine Context codec v2 (`bitexact-predictive-context-package-v1`, `BCTX`/`PP
 
 - Model and published runtime: [Selenite-Qwen3.8-27B-Clear (`v2-linux-20261101`)](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear/tree/v2-linux-20261101) (formerly `Qwen3.8-27B-GeoRefine-Context`)
 - Abliterated Clear-tier package: [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear) (formerly `Qwen3.8-27B-GeoRefine-Context-abliterated`)
-- Qwen4 MoE Clear-tier package: [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear) (`1.524513x`, `74,549,622,251 bytes`, `1,466/1,466` tensors verified bit-exact; storage and restoration release, native MoE GPU serving not yet measured)
+- Qwen4 MoE Clear-tier package: [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear) (`1.524513x`, `74,549,622,251 bytes`, `1,466/1,466` tensors verified bit-exact; fits on 1x 96 GB GPU vs 105.85 GiB BF16 parent; Blackwell BI-GEMM component decode measured 94.4 tok/s at M=1 to 8,026.3 tok/s aggregate at M=128, 1.1816x faster than cuBLAS BF16 on lm_head, 7/7 matrix classes 100% bit-exact)
 - Python distribution: `georefine-context-fast-runtime` `0.1.1+cu129`
 - Codec source: [`context-runtime/`](../context-runtime/)
 - Measured scope: [`summary.json`](../proofs/context-linux-v2/summary.json)
