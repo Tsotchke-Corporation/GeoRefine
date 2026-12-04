@@ -120,3 +120,15 @@ Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB, `sm_120`, CUD
 | `mlp.shared.down` | `2048 x 512` | **100% exact** | **12.26 us** vs 12.73 us | **1.039x faster** | **171.1 GB/s** |
 
 Receipt: `docs/qwen4_35b_a3b_clear_v3_blackwell_bench.json`.
+
+#### 9-Slot Fused Grouped MoE Decode (8 Routed + 1 Shared Expert in 1 Launch)
+
+Fusing the shared expert as the 9th slot of the grouped MoE launch (`bi_gemv_m1_moe_grouped_tbe2_kernel`, `__grid_constant__ BiMoEBatch`, `NW=4`, 0 bytes stack/spill, 0 differing bits vs 9 separate launches) eliminates the standalone shared-expert launch floor on cold-HBM `M = 1` decode:
+
+| Grouped MoE Op (8 Routed + 1 Shared) | Shape (`Slots x N x K`) | Bit-Exact | Cold-HBM `M = 1` (GeoRefine vs cuBLAS BF16) | Speedup vs cuBLAS | Marginal Shared Expert Cost |
+|---|---|:---:|:---:|:---:|:---:|
+| `mlp.experts+shared.down` (9x fused, `S=1`) | `9 x 2048 x 512` | **100% exact** | **28.63 us** vs 72.51 us | **2.532x faster** | **2.17 us** (5.07x faster vs 11.01 us standalone) |
+| `mlp.experts+shared.gate_up` (9x fused, `S=1`) | `9 x 1024 x 2048` | **100% exact** | **41.79 us** vs 93.91 us | **2.247x faster** | **0.73 us** vs 8x `S=2` (3.06 us at matched `S=2`, 4.77x faster vs 14.61 us standalone) |
+
+Receipt: `docs/qwen4_35b_a3b_clear_v4_moe9_blackwell_bench.json`.
+

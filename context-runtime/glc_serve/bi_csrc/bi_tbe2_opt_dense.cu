@@ -12,6 +12,15 @@ cudaError_t bi_gemm_dense(int fmt, const __nv_bfloat16* x, int64_t ldx, int M, c
     default: return cudaErrorInvalidValue;
   }
 }
+cudaError_t bi_gemv_m1_moe_grouped_dense(int fmt, const __nv_bfloat16* x, int64_t x_slot_stride,
+                                         const BiDesc* descs, int num_slots, int S,
+                                         __nv_bfloat16* y, float* ws, cudaStream_t st) {
+  switch (fmt) {
+    case BI_BF16: return bi_tbe2_opt_private::launch_moe_grouped_m1<BI_BF16,0>(x,x_slot_stride,descs,num_slots,S,y,ws,st);
+    case BI_TBE2: return bi_tbe2_opt_private::launch_moe_grouped_m1<BI_TBE2,0>(x,x_slot_stride,descs,num_slots,S,y,ws,st);
+    default: return cudaErrorInvalidValue;
+  }
+}
 cudaError_t bi_decode_dense(int fmt,const BiDesc& d,int S,__nv_bfloat16* out,cudaStream_t st,int wg) {
   switch (fmt) {
     case BI_BF16: return bi_tbe2_opt_private::launch_decode<BI_BF16,0>(d,S,out,st,wg);
