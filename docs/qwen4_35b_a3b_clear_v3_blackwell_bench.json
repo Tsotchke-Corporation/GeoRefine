@@ -1,0 +1,84 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "methodology": "cold_hbm_l2_flushed_192MB",
+  "kernel": "bi_gemv_m1_tbe2_kernel + r==0 fast-path",
+  "results": [
+    {
+      "name": "lm_head.weight",
+      "N": 248320,
+      "K": 2048,
+      "S": 1,
+      "exact": true,
+      "m1_bi_us": 544.77,
+      "m1_cublas_us": 695.45,
+      "m1_speedup": 1.2766,
+      "m1_eff_gb_s": 1867.1
+    },
+    {
+      "name": "linear_attn.in_proj_qkv (GDN)",
+      "N": 8192,
+      "K": 2048,
+      "S": 2,
+      "exact": true,
+      "m1_bi_us": 41.8,
+      "m1_cublas_us": 50.16,
+      "m1_speedup": 1.1999,
+      "m1_eff_gb_s": 802.8
+    },
+    {
+      "name": "self_attn.q_proj (Attention)",
+      "N": 8192,
+      "K": 2048,
+      "S": 2,
+      "exact": true,
+      "m1_bi_us": 40.94,
+      "m1_cublas_us": 50.08,
+      "m1_speedup": 1.2233,
+      "m1_eff_gb_s": 819.6
+    },
+    {
+      "name": "mlp.experts.gate_up (8x grouped)",
+      "N": 8192,
+      "K": 2048,
+      "S": 2,
+      "exact": true,
+      "m1_bi_us": 42.18,
+      "m1_cublas_us": 50.33,
+      "m1_speedup": 1.1933,
+      "m1_eff_gb_s": 795.5
+    },
+    {
+      "name": "mlp.experts.down (8x grouped)",
+      "N": 16384,
+      "K": 512,
+      "S": 1,
+      "exact": true,
+      "m1_bi_us": 26.59,
+      "m1_cublas_us": 28.98,
+      "m1_speedup": 1.0898,
+      "m1_eff_gb_s": 630.9
+    },
+    {
+      "name": "mlp.shared.gate_up (fused)",
+      "N": 1024,
+      "K": 2048,
+      "S": 4,
+      "exact": true,
+      "m1_bi_us": 16.49,
+      "m1_cublas_us": 21.95,
+      "m1_speedup": 1.3312,
+      "m1_eff_gb_s": 254.3
+    },
+    {
+      "name": "mlp.shared.down",
+      "N": 2048,
+      "K": 512,
+      "S": 2,
+      "exact": true,
+      "m1_bi_us": 12.26,
+      "m1_cublas_us": 12.73,
+      "m1_speedup": 1.0388,
+      "m1_eff_gb_s": 171.1
+    }
+  ]
+}

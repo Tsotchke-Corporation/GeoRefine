@@ -384,13 +384,17 @@ struct Ld<F_TBE2, KQT> {
   // split start: O(row, c) = 32 * grp[row, c >> 4] + unit * sum(len[row, 16g .. c-1])
   static __device__ __forceinline__ void start(const WDesc& d, int row, int c, int, C& k) {
     const int g = c >> 4, r = c & 15;
-    const uint32_t* lw = reinterpret_cast<const uint32_t*>(d.t2_len + (int64_t)row * d.t2_nchp + 16 * g);
     uint32_t sum = 0u;
+    if (r > 0) {
+      const uint32_t* lw = reinterpret_cast<const uint32_t*>(d.t2_len + (int64_t)row * d.t2_nchp + 16 * g);
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int keep = min(max(r - 4 * q, 0), 4);                   // len bytes of chunks < c
-      const uint32_t m = keep >= 4 ? 0xffffffffu : ((1u << (8 * keep)) - 1u);
-      sum = __dp4a(__ldg(lw + q) & m, 0x01010101u, sum);
+      for (int q = 0; q < 4; ++q) {
+        const int keep = min(max(r - 4 * q, 0), 4);                 // len bytes of chunks < c
+        if (keep > 0) {
+          const uint32_t m = keep >= 4 ? 0xffffffffu : ((1u << (8 * keep)) - 1u);
+          sum = __dp4a(__ldg(lw + q) & m, 0x01010101u, sum);
+        }
+      }
     }
     k.rp = (uint32_t)__ldg(d.t2_rowp + row);
     const uint32_t bits = sum << ((k.rp >> 8) & 0xffu);
@@ -668,6 +672,84 @@ static inline unsigned int* nr1_tile_counters(size_t need) {
     cap = ncap;
   }
   return d_cnt;
+}
+
+// Specialized register-pinned K==512 multi-row M==1 TBE2-OPT GEMV kernel (RPR rows per
+// half-warp): pins all 4 chunks of x[0..511] in registers once (zero activation reloads),
+// amortizes codebook prologue + __syncthreads() across RPR rows, and pipelines row r+1's
+// D::start + D::load(chunk 0) behind row r's final FMA + shuffle + store (zero bubbles!).
+template <int FMT, int KQT, int NW, int RPR>
+__global__ void __launch_bounds__(32 * NW, 8)
+bi_gemv_m1_k512_tbe2_kernel(const __nv_bfloat16* __restrict__ x, WDesc d,
+                            __nv_bfloat16* __restrict__ y) {
+  extern __shared__ __align__(16) unsigned char smraw[];
+  using D = Drv<Ld<FMT, KQT>>;
+  uint32_t* tab = reinterpret_cast<uint32_t*>(smraw);
+  constexpr int HALF_WARPS = 2 * NW;
+  constexpr int ROWS_PER_CTA = HALF_WARPS * RPR;
+  const int n0 = blockIdx.x * ROWS_PER_CTA;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int half = lane >> 4, j = lane & 15;
+  const int hw = warp * 2 + half;
+
+  // Pin entire K=512 activation vector (4 chunks of 128 BF16) in registers ONCE!
+  float2 xf[4][4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + c * CH + 8 * j));
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      xf[c][q] = __bfloat1622float2(xp[q]);
+    }
+  }
+
+  if constexpr (D::kTab > 0) {
+    D::prologue(d, tab);
+  }
+  int cur_row = n0 + hw;
+  int cur_rowg = min(cur_row, d.N - 1);
+  typename D::R raw;
+  typename D::C cur;
+  D::start(d, cur_rowg, 0, lane, cur);
+  raw = D::load(d, cur_rowg, 8 * j, lane, cur);
+  if constexpr (D::kTab > 0) {
+    if constexpr (NW == 1) __syncwarp();
+    else __syncthreads();
+  }
+
+#pragma unroll
+  for (int r = 0; r < RPR; ++r) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const uint4 wv = D::dec(d, raw, cur_rowg, c * CH + 8 * j, lane, j, cur, tab);
+      if (c < 3) {
+        raw = D::load(d, cur_rowg, (c + 1) * CH + 8 * j, lane, cur);
+      } else if (r + 1 < RPR) {
+        const int next_rowg = min(cur_row + HALF_WARPS, d.N - 1);
+        D::start(d, next_rowg, 0, lane, cur);
+        raw = D::load(d, next_rowg, 8 * j, lane, cur);
+      }
+      const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float2 wf = __bfloat1622float2(wp[q]);
+        acc = __fmaf_rn(wf.x, xf[c][q].x, acc);
+        acc = __fmaf_rn(wf.y, xf[c][q].y, acc);
+      }
+    }
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) {
+      acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off, 16));
+    }
+    if (j == 0 && cur_row < d.N) {
+      const float o = d.bias ? __fadd_rn(acc, __bfloat162float(d.bias[cur_row])) : acc;
+      y[cur_row] = __float2bfloat16_rn(o);
+    }
+    cur_row += HALF_WARPS;
+    cur_rowg = min(cur_row, d.N - 1);
+  }
 }
 
 // Register-only M==1 TBE2-OPT GEMV kernel: ZERO Ws/Xs shared memory, ZERO loop barriers,
@@ -1114,6 +1196,14 @@ inline cudaError_t launch_fmt(const __nv_bfloat16* x, int64_t ldx, int M, const 
   } else {
     const int mt = M >= MTILE ? 4 : (M + 15) / 16;
     if (M == 1) {
+      if (d.K == 512 && d.N >= 8192) {
+        constexpr int NW = 8;
+        constexpr int RPC = 2 * NW;
+        dim3 grid((d.N + RPC - 1) / RPC, S, 1);
+        unsigned int* cnt = S > 1 ? nr1_tile_counters((size_t)grid.x) : nullptr;
+        bi_gemv_m1_tbe2_kernel<FMT, KQT, NW><<<grid, 32 * NW, TAB, st>>>(x, d, S, y, ws, cnt);
+        return cudaGetLastError();
+      }
       if (d.N <= 2048) {
         constexpr int NW = 1;
         constexpr int RPC = 2 * NW;
