@@ -104,3 +104,19 @@ GPU serving uses CUDA-enabled PyTorch, Triton, Transformers, and Accelerate. The
 The Python interface exposes `load_predictive_model` and `load_predictive_mtp` in `scripts.bitexact_predictive_serving`. The MTP head can be used with `MTPSpeculator` from `scripts.bitexact_context_mtp`.
 
 To generate candidate frames and build a package from a BCTX package, see `python -m scripts.bitexact_predictive_package --help`. Candidate generation checks exact reconstruction and resumes from receipts whose hashes match.
+
+### Blackwell `sm_120` Cold-HBM M = 1 Decode Measurements (7/7 Matrix Classes Faster Than cuBLAS BF16)
+
+Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB, `sm_120`, CUDA 12.9)** with 192 MB L2 cache flushes between iterations (`bi_gemv_m1_tbe2_kernel` + `bi_gemm_nr1_kernel`, `BI_TBE2_OPT=1`):
+
+| Matrix Class (`Qwen/Qwen4-35B-A3B`) | Shape (`N x K`) | Bit-Exact | Cold-HBM `M = 1` (GeoRefine vs cuBLAS BF16) | Speedup | Effective BF16 BW |
+|---|---|:---:|:---:|:---:|:---:|
+| `lm_head.weight` | `248320 x 2048` | **100% exact** | **551.02 us** vs 695.69 us | **1.263x faster** | **1,845.9 GB/s** |
+| `linear_attn.in_proj_qkv` (GDN) | `8192 x 2048` | **100% exact** | **41.84 us** vs 52.00 us | **1.243x faster** | **802.0 GB/s** |
+| `self_attn.q_proj` (Attention) | `8192 x 2048` | **100% exact** | **41.16 us** vs 50.77 us | **1.233x faster** | **815.1 GB/s** |
+| `mlp.experts.gate_up` (8x grouped) | `8192 x 2048` | **100% exact** | **41.40 us** vs 50.70 us | **1.225x faster** | **810.5 GB/s** |
+| `mlp.experts.down` (8x grouped) | `16384 x 512` | **100% exact** | **27.62 us** vs 28.64 us | **1.037x faster** | **607.4 GB/s** |
+| `mlp.shared.gate_up` (fused) | `1024 x 2048` | **100% exact** | **16.47 us** vs 21.64 us | **1.315x faster** | **254.7 GB/s** |
+| `mlp.shared.down` | `2048 x 512` | **100% exact** | **12.32 us** vs 12.74 us | **1.033x faster** | **170.2 GB/s** |
+
+Receipt: `docs/qwen4_35b_a3b_clear_v2_blackwell_bench.json`.

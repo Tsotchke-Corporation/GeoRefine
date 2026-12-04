@@ -369,16 +369,16 @@ struct Ld<F_TBE2, KQT> {
   //   w0 = R(cb0 cb1 cb2 cb3)  w1 = R(cb4 cb5 0 0)  w2 = R(cb6 cb7 cb8 cb9)  w3 = R(cb10 cb11 cb12 0)
   // (bytes 6/7 of each 8-byte half are the escape placeholders, always overwritten).
   static __device__ __forceinline__ void prologue(const WDesc& d, uint32_t* tab) {
-    if ((int)threadIdx.x < 4 * d.t2_ncb) {
-      const uint32_t* src = reinterpret_cast<const uint32_t*>(d.t2_cb) + 4 * (threadIdx.x >> 2);
-      const uint32_t q = threadIdx.x & 3u;
+    for (int ti = (int)threadIdx.x; ti < 4 * d.t2_ncb; ti += (int)blockDim.x) {
+      const uint32_t* src = reinterpret_cast<const uint32_t*>(d.t2_cb) + 4 * (ti >> 2);
+      const uint32_t q = (uint32_t)ti & 3u;
       const uint32_t c0 = __ldg(src), c1 = __ldg(src + 1), c2 = __ldg(src + 2), c3 = __ldg(src + 3);
       uint32_t v;
       if (q == 0u) v = c0;                                   // cb0..cb3
       else if (q == 1u) v = c1 & 0x0000FFFFu;                // cb4 cb5 0 0
       else if (q == 2u) v = __byte_perm(c1, c2, 0x5432u);    // cb6 cb7 cb8 cb9
       else v = __byte_perm(c2, c3, 0x0432u) & 0x00FFFFFFu;   // cb10 cb11 cb12 0
-      tab[threadIdx.x] = t2_rotr8x4(v);
+      tab[ti] = t2_rotr8x4(v);
     }
   }
   // split start: O(row, c) = 32 * grp[row, c >> 4] + unit * sum(len[row, 16g .. c-1])
@@ -652,6 +652,357 @@ bi_gemm_kernel(const __nv_bfloat16* __restrict__ x, int64_t ldx, int M, WDesc d,
   }
 }
 
+
+// NR=1 parallel-decode same-MMA TBE2-OPT kernel: 4 warps per 8 output rows (1 row pair per
+// warp instead of 4), cutting per-chunk TBE2 decode latency by 4x while preserving the exact
+// split-K boundaries, decode order, mma.m16n8k16 chain, and single BF16 rounding (0 bit flips).
+
+static inline unsigned int* nr1_tile_counters(size_t need) {
+  static unsigned int* d_cnt = nullptr;
+  static size_t cap = 0;
+  if (need > cap) {
+    if (d_cnt) cudaFree(d_cnt);
+    size_t ncap = need < 65536 ? 65536 : need;
+    cudaMalloc(&d_cnt, ncap * sizeof(unsigned int));
+    cudaMemset(d_cnt, 0, ncap * sizeof(unsigned int));
+    cap = ncap;
+  }
+  return d_cnt;
+}
+
+// Register-only M==1 TBE2-OPT GEMV kernel: ZERO Ws/Xs shared memory, ZERO loop barriers,
+// 100% active threads (every half-warp = 16 lanes owns 1 output row, decodes 8 BF16 weights
+// directly into registers, multiplies by __ldg activations in FP32, reduces across 16 lanes
+// via butterfly shuffle, and uses deterministic single-launch last-arriver split-K reduce).
+template <int FMT, int KQT, int NW>
+__global__ void __launch_bounds__(32 * NW, 8)
+bi_gemv_m1_tbe2_kernel(const __nv_bfloat16* __restrict__ x, WDesc d, int S,
+                       __nv_bfloat16* __restrict__ y, float* __restrict__ ws,
+                       unsigned int* __restrict__ cnt) {
+  extern __shared__ __align__(16) unsigned char smraw[];
+  using D = Drv<Ld<FMT, KQT>>;
+  uint32_t* tab = reinterpret_cast<uint32_t*>(smraw);
+  constexpr int ROWS_PER_CTA = 2 * NW;
+  const int n0 = blockIdx.x * ROWS_PER_CTA, s = blockIdx.y;
+  const int nch = d.K / CH;
+  const int c0 = (int)(((int64_t)s * nch) / S), c1 = (int)(((int64_t)(s + 1) * nch) / S);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int half = lane >> 4, j = lane & 15;
+  const int rowl = warp * 2 + half;
+  const int rowg = min(n0 + rowl, d.N - 1);
+
+  typename D::R raw;
+  typename D::C cur;
+  if constexpr (D::kTab > 0) {
+    D::prologue(d, tab);
+  }
+  if (c0 < c1) {
+    D::start(d, rowg, c0, lane, cur);
+    raw = D::load(d, rowg, c0 * CH + 8 * j, lane, cur);
+  }
+  if constexpr (D::kTab > 0) {
+    if constexpr (NW == 1) __syncwarp();
+    else __syncthreads();
+  }
+
+  float acc = 0.0f;
+  for (int c = c0; c < c1; ++c) {
+    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + c * CH + 8 * j));
+    const uint4 wv = D::dec(d, raw, rowg, c * CH + 8 * j, lane, j, cur, tab);
+    if (c + 1 < c1) {
+      raw = D::load(d, rowg, (c + 1) * CH + 8 * j, lane, cur);
+    }
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float2 xf = __bfloat1622float2(xp[q]);
+      const float2 wf = __bfloat1622float2(wp[q]);
+      acc = __fmaf_rn(wf.x, xf.x, acc);
+      acc = __fmaf_rn(wf.y, xf.y, acc);
+    }
+  }
+  // Exact 16-lane half-warp reduction (deterministic tree order)
+#pragma unroll
+  for (int off = 8; off >= 1; off >>= 1) {
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off, 16));
+  }
+  const int nn = n0 + rowl;
+  if (j == 0 && nn < d.N) {
+    if (S == 1) {
+      const float o = d.bias ? __fadd_rn(acc, __bfloat162float(d.bias[nn])) : acc;
+      y[nn] = __float2bfloat16_rn(o);
+    } else {
+      ws[(int64_t)s * d.N + nn] = acc;
+    }
+  }
+  if (S > 1) {
+    __shared__ int is_last;
+    if constexpr (NW == 1) __syncwarp(); else __syncthreads();
+    __threadfence();
+    if (threadIdx.x == 0) {
+      const size_t tid_cnt = (size_t)blockIdx.x;
+      unsigned int prev = atomicAdd(&cnt[tid_cnt], 1u);
+      is_last = (prev == (unsigned int)(S - 1)) ? 1 : 0;
+      if (is_last) cnt[tid_cnt] = 0u;
+    }
+    if constexpr (NW == 1) __syncwarp(); else __syncthreads();
+    if (is_last && j == 0 && nn < d.N) {
+      float t = ws[nn];
+      for (int ss = 1; ss < S; ++ss) t = __fadd_rn(t, ws[(int64_t)ss * d.N + nn]);
+      if (d.bias) t = __fadd_rn(t, __bfloat162float(d.bias[nn]));
+      y[nn] = __float2bfloat16_rn(t);
+    }
+  }
+}
+
+
+template <int FMT, int KQT, int MT, int NW_MMA>
+__global__ void __launch_bounds__(128 * NW_MMA, NW_MMA == 1 ? 4 : 2)
+bi_gemm_nr1_kernel(const __nv_bfloat16* __restrict__ x, int64_t ldx, int M, WDesc d, int S,
+                   __nv_bfloat16* __restrict__ y, int64_t ldy, float* __restrict__ ws,
+                   unsigned int* __restrict__ cnt) {
+  extern __shared__ __align__(16) unsigned char smraw[];
+  constexpr int BN_N = 8 * NW_MMA;
+  constexpr int THR = 128 * NW_MMA;
+  __nv_bfloat16* Ws = reinterpret_cast<__nv_bfloat16*>(smraw);
+  __nv_bfloat16* Xs = Ws + BN_N * LDS;
+  using D = Drv<Ld<FMT, KQT>>;
+  uint32_t* tab = reinterpret_cast<uint32_t*>(Xs + MT * 16 * LDS);
+  const int n0 = blockIdx.x * BN_N, s = blockIdx.y, m0 = blockIdx.z * MTILE;
+  const int nch = d.K / CH;
+  const int c0 = (int)(((int64_t)s * nch) / S), c1 = (int)(((int64_t)(s + 1) * nch) / S);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int half = lane >> 4, j = lane & 15;
+  const int rowl = warp * 2 + half;
+  const int rowg = min(n0 + rowl, d.N - 1);
+
+  float acc[MT][4];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[mt][e] = 0.0f;
+
+  const int active_m = max(0, min(MT * 16, M - m0));
+  if (active_m < MT * 16) {
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int i = (int)threadIdx.x + active_m * 16; i < MT * 256; i += THR) {
+      const int r = i >> 4, cv = i & 15;
+      *reinterpret_cast<uint4*>(Xs + r * LDS + cv * 8) = z4;
+    }
+  }
+
+  typename D::R raw;
+  typename D::C cur;
+  if constexpr (D::kTab > 0) {
+    D::prologue(d, tab);
+  }
+  if (c0 < c1) {
+    D::start(d, rowg, c0, lane, cur);
+    raw = D::load(d, rowg, c0 * CH + 8 * j, lane, cur);
+  }
+  __syncthreads();
+
+  const int active_vecs = active_m * 16;
+  for (int c = c0; c < c1; ++c) {
+    for (int i = (int)threadIdx.x; i < active_vecs; i += THR) {
+      const int r = i >> 4, cv = i & 15;
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)(m0 + r) * ldx + c * CH + cv * 8));
+      *reinterpret_cast<uint4*>(Xs + r * LDS + cv * 8) = v;
+    }
+    const uint4 w = D::dec(d, raw, rowg, c * CH + 8 * j, lane, j, cur, tab);
+    *reinterpret_cast<uint4*>(Ws + rowl * LDS + 8 * j) = w;
+    if (c + 1 < c1) {
+      raw = D::load(d, rowg, (c + 1) * CH + 8 * j, lane, cur);
+    }
+    __syncthreads();
+    if (warp < NW_MMA) {
+#pragma unroll
+      for (int kk = 0; kk < CH; kk += 16) {
+        uint32_t b[2];
+        ldsm_x2(b, Ws + (warp * 8 + (lane & 7)) * LDS + kk + ((lane >> 3) & 1) * 8);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          uint32_t a[4];
+          ldsm_x4(a, Xs + (mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LDS + kk + (lane >> 4) * 8);
+          mma16816(acc[mt], a, b);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if (warp < NW_MMA) {
+    const int g = lane >> 2, t4 = lane & 3;
+    const int n = n0 + warp * 8 + 2 * t4;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int m = m0 + mt * 16 + g + 8 * h;
+        if (m >= M) continue;
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int nn = n + e;
+          if (nn >= d.N) continue;
+          const float v = acc[mt][2 * h + e];
+          if (S == 1) {
+            const float o = d.bias ? __fadd_rn(v, __bfloat162float(d.bias[nn])) : v;
+            y[(int64_t)m * ldy + nn] = __float2bfloat16_rn(o);
+          } else {
+            ws[((int64_t)s * M + m) * d.N + nn] = v;
+          }
+        }
+      }
+    }
+  }
+  if (S > 1) {
+    __shared__ int is_last;
+    __syncthreads();
+    __threadfence();
+    if (threadIdx.x == 0) {
+      const size_t tid_cnt = (size_t)blockIdx.z * gridDim.x + blockIdx.x;
+      unsigned int prev = atomicAdd(&cnt[tid_cnt], 1u);
+      is_last = (prev == (unsigned int)(S - 1)) ? 1 : 0;
+      if (is_last) cnt[tid_cnt] = 0u;
+    }
+    __syncthreads();
+    if (is_last && warp < NW_MMA) {
+      const int g = lane >> 2, t4 = lane & 3;
+      const int n = n0 + warp * 8 + 2 * t4;
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int m = m0 + mt * 16 + g + 8 * h;
+          if (m >= M) continue;
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int nn = n + e;
+            if (nn >= d.N) continue;
+            float t = ws[(int64_t)m * d.N + nn];
+            for (int ss = 1; ss < S; ++ss) t = __fadd_rn(t, ws[((int64_t)ss * M + m) * d.N + nn]);
+            if (d.bias) t = __fadd_rn(t, __bfloat162float(d.bias[nn]));
+            y[(int64_t)m * ldy + nn] = __float2bfloat16_rn(t);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Narrow-N same-MMA TBE2-OPT kernel for small-N MoE/GDN/Attention shapes (NW in {1, 4},
+// BN_N = 8*NW). Preserves exact split-K boundaries, decode order, mma.m16n8k16 chain, and
+// single BF16 rounding -> 0 differing bits, while multiplying CTA count 2x-8x on Blackwell.
+template <int FMT, int KQT, int MT, int NW>
+__global__ void __launch_bounds__(32 * NW, NW == 1 ? 8 : 2)
+bi_gemm_narrow_kernel(const __nv_bfloat16* __restrict__ x, int64_t ldx, int M, WDesc d, int S,
+                      __nv_bfloat16* __restrict__ y, int64_t ldy, float* __restrict__ ws) {
+  extern __shared__ __align__(16) unsigned char smraw[];
+  constexpr int BN_N = 8 * NW;
+  constexpr int THR = 32 * NW;
+  constexpr int NR = 4;
+  __nv_bfloat16* Ws = reinterpret_cast<__nv_bfloat16*>(smraw);
+  __nv_bfloat16* Xs = Ws + BN_N * LDS;
+  using D = Drv<Ld<FMT, KQT>>;
+  uint32_t* tab = reinterpret_cast<uint32_t*>(Xs + MT * 16 * LDS);
+  const int n0 = blockIdx.x * BN_N, s = blockIdx.y, m0 = blockIdx.z * MTILE;
+  const int nch = d.K / CH;
+  const int c0 = (int)(((int64_t)s * nch) / S), c1 = (int)(((int64_t)(s + 1) * nch) / S);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int half = lane >> 4, j = lane & 15;
+  int rowl[NR], rowg[NR];
+#pragma unroll
+  for (int i = 0; i < NR; ++i) {
+    rowl[i] = warp * 8 + 2 * i + half;
+    rowg[i] = min(n0 + rowl[i], d.N - 1);
+  }
+  float acc[MT][4];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[mt][e] = 0.0f;
+
+  const int active_m = max(0, min(MT * 16, M - m0));
+  if (active_m < MT * 16) {
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int i = (int)threadIdx.x + active_m * 16; i < MT * 256; i += THR) {
+      const int r = i >> 4, cv = i & 15;
+      *reinterpret_cast<uint4*>(Xs + r * LDS + cv * 8) = z4;
+    }
+  }
+
+  typename D::R raw[NR];
+  typename D::C cur[NR];
+  if constexpr (D::kTab > 0) {
+    D::prologue(d, tab);
+  }
+  // Overlap first chunk cursor/weight loads with codebook prologue before the sync.
+  if (c0 < c1) {
+#pragma unroll
+    for (int i = 0; i < NR; ++i) {
+      D::start(d, rowg[i], c0, lane, cur[i]);
+      raw[i] = D::load(d, rowg[i], c0 * CH + 8 * j, lane, cur[i]);
+    }
+  }
+  if constexpr (NW == 1) __syncwarp();
+  else __syncthreads();
+
+  const int active_vecs = active_m * 16;
+  for (int c = c0; c < c1; ++c) {
+    for (int i = (int)threadIdx.x; i < active_vecs; i += THR) {
+      const int r = i >> 4, cv = i & 15;
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)(m0 + r) * ldx + c * CH + cv * 8));
+      *reinterpret_cast<uint4*>(Xs + r * LDS + cv * 8) = v;
+    }
+#pragma unroll
+    for (int i = 0; i < NR; ++i) {
+      const uint4 w = D::dec(d, raw[i], rowg[i], c * CH + 8 * j, lane, j, cur[i], tab);
+      *reinterpret_cast<uint4*>(Ws + rowl[i] * LDS + 8 * j) = w;
+    }
+    if (c + 1 < c1) {
+#pragma unroll
+      for (int i = 0; i < NR; ++i) raw[i] = D::load(d, rowg[i], (c + 1) * CH + 8 * j, lane, cur[i]);
+    }
+    if constexpr (NW == 1) __syncwarp();
+    else __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < CH; kk += 16) {
+      uint32_t b[2];
+      ldsm_x2(b, Ws + (warp * 8 + (lane & 7)) * LDS + kk + ((lane >> 3) & 1) * 8);
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        uint32_t a[4];
+        ldsm_x4(a, Xs + (mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LDS + kk + (lane >> 4) * 8);
+        mma16816(acc[mt], a, b);
+      }
+    }
+    if constexpr (NW == 1) __syncwarp();
+    else __syncthreads();
+  }
+  const int g = lane >> 2, t4 = lane & 3;
+  const int n = n0 + warp * 8 + 2 * t4;
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int m = m0 + mt * 16 + g + 8 * h;
+      if (m >= M) continue;
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int nn = n + e;
+        if (nn >= d.N) continue;
+        const float v = acc[mt][2 * h + e];
+        if (S == 1) {
+          const float o = d.bias ? __fadd_rn(v, __bfloat162float(d.bias[nn])) : v;
+          y[(int64_t)m * ldy + nn] = __float2bfloat16_rn(o);
+        } else {
+          ws[((int64_t)s * M + m) * d.N + nn] = v;
+        }
+      }
+    }
+  }
+}
+
 // S partials added in split order, + bias, one rounding.  grid (ceil(N/256), M), 256 threads.
 static __global__ void bi_reduce_kernel(const float* __restrict__ ws, int S, int M, int N,
                                  const __nv_bfloat16* __restrict__ bias,
@@ -762,13 +1113,57 @@ inline cudaError_t launch_fmt(const __nv_bfloat16* x, int64_t ldx, int M, const 
     bi_gemm_kernel<FMT, KQT, 4, 2><<<grid, 512, smem, st>>>(x, ldx, M, d, S, y, ldy, ws);
   } else {
     const int mt = M >= MTILE ? 4 : (M + 15) / 16;
-    dim3 grid((d.N + BN - 1) / BN, S, (M + MTILE - 1) / MTILE);
-    const size_t smem = (size_t)(BN + mt * 16) * LDS * 2 + TAB;
-    switch (mt) {
-      case 1: bi_gemm_kernel<FMT, KQT, 1, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
-      case 2: bi_gemm_kernel<FMT, KQT, 2, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
-      case 3: bi_gemm_kernel<FMT, KQT, 3, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
-      default: bi_gemm_kernel<FMT, KQT, 4, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
+    if (M == 1) {
+      if (d.N <= 2048) {
+        constexpr int NW = 1;
+        constexpr int RPC = 2 * NW;
+        dim3 grid((d.N + RPC - 1) / RPC, S, 1);
+        unsigned int* cnt = S > 1 ? nr1_tile_counters((size_t)grid.x) : nullptr;
+        bi_gemv_m1_tbe2_kernel<FMT, KQT, NW><<<grid, 32 * NW, TAB, st>>>(x, d, S, y, ws, cnt);
+      } else {
+        constexpr int NW = 4;
+        constexpr int RPC = 2 * NW;
+        dim3 grid((d.N + RPC - 1) / RPC, S, 1);
+        unsigned int* cnt = S > 1 ? nr1_tile_counters((size_t)grid.x) : nullptr;
+        bi_gemv_m1_tbe2_kernel<FMT, KQT, NW><<<grid, 32 * NW, TAB, st>>>(x, d, S, y, ws, cnt);
+      }
+      return cudaGetLastError();
+    }
+    if (d.N <= 2048 && M <= MTILE) {
+      constexpr int NW_MMA = 1;
+      constexpr int BN_N = 8 * NW_MMA;
+      dim3 grid((d.N + BN_N - 1) / BN_N, S, (M + MTILE - 1) / MTILE);
+      const size_t smem = (size_t)(BN_N + mt * 16) * LDS * 2 + TAB;
+      unsigned int* cnt = S > 1 ? nr1_tile_counters((size_t)grid.x * grid.z) : nullptr;
+      switch (mt) {
+        case 1: bi_gemm_nr1_kernel<FMT, KQT, 1, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+        case 2: bi_gemm_nr1_kernel<FMT, KQT, 2, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+        case 3: bi_gemm_nr1_kernel<FMT, KQT, 3, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+        default: bi_gemm_nr1_kernel<FMT, KQT, 4, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+      }
+      return cudaGetLastError();
+    } else if (d.N <= 16384 && M <= MTILE) {
+      constexpr int NW_MMA = 2;
+      constexpr int BN_N = 8 * NW_MMA;
+      dim3 grid((d.N + BN_N - 1) / BN_N, S, (M + MTILE - 1) / MTILE);
+      const size_t smem = (size_t)(BN_N + mt * 16) * LDS * 2 + TAB;
+      unsigned int* cnt = S > 1 ? nr1_tile_counters((size_t)grid.x * grid.z) : nullptr;
+      switch (mt) {
+        case 1: bi_gemm_nr1_kernel<FMT, KQT, 1, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+        case 2: bi_gemm_nr1_kernel<FMT, KQT, 2, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+        case 3: bi_gemm_nr1_kernel<FMT, KQT, 3, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+        default: bi_gemm_nr1_kernel<FMT, KQT, 4, NW_MMA><<<grid, 128 * NW_MMA, smem, st>>>(x, ldx, M, d, S, y, ldy, ws, cnt); break;
+      }
+      return cudaGetLastError();
+    } else {
+      dim3 grid((d.N + BN - 1) / BN, S, (M + MTILE - 1) / MTILE);
+      const size_t smem = (size_t)(BN + mt * 16) * LDS * 2 + TAB;
+      switch (mt) {
+        case 1: bi_gemm_kernel<FMT, KQT, 1, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
+        case 2: bi_gemm_kernel<FMT, KQT, 2, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
+        case 3: bi_gemm_kernel<FMT, KQT, 3, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
+        default: bi_gemm_kernel<FMT, KQT, 4, 1><<<grid, 256, smem, st>>>(x, ldx, M, d, S, y, ldy, ws); break;
+      }
     }
   }
   cudaError_t e = cudaGetLastError();
