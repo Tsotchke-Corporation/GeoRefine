@@ -4,6 +4,7 @@ GeoRefine Context codec v2 (`bitexact-predictive-context-package-v1`, `BCTX`/`PP
 
 - Model and published runtime: [Selenite-Qwen3.8-27B-Clear (`v2-linux-20261101`)](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear/tree/v2-linux-20261101) (formerly `Qwen3.8-27B-GeoRefine-Context`)
 - Abliterated Clear-tier package: [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear) (formerly `Qwen3.8-27B-GeoRefine-Context-abliterated`)
+- Qwen4 MoE Clear-tier package: [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear) (`1.524513x`, `74,549,622,251 bytes`, `1,466/1,466` tensors verified bit-exact; storage and restoration release, native MoE GPU serving not yet measured)
 - Python distribution: `georefine-context-fast-runtime` `0.1.1+cu129`
 - Codec source: [`context-runtime/`](../context-runtime/)
 - Measured scope: [`summary.json`](../proofs/context-linux-v2/summary.json)
@@ -34,7 +35,8 @@ The wheel pins Torch `2.9.1+cu129`, TorchVision `0.24.1+cu129`, and Transformers
 | Matched CUDA 12.9 wheel | `e64de51241c387efbdbc63f7185985b6106e5310350eb9540415dc3a6339e752` |
 | Frozen original source distribution | `d45ef9f97ce7366b7c9586021f44422be8441ad6640169ded5d21f95d8e9dce4` |
 | Runtime source manifest | `49c8e64604bb6209fde937914943b95e87f2eeed1e6c76b9d5da21d7009d50ff` |
-| Model package manifest | `bbac23fdeba3020f8951d7a0a005016985c40add08979f37a85df2f22ccbacee` |
+| Model package manifest (`Selenite-Qwen3.8-27B-Clear`) | `bbac23fdeba3020f8951d7a0a005016985c40add08979f37a85df2f22ccbacee` |
+| Model package manifest (`Selenite-Qwen4-35B-A3B-Clear`) | `77f2b305d30382ee3bb76ad331d9581e2d2ad08991128d1694f4da8f8e50cc7d` |
 
 The GitHub source snapshot introduces no runtime arithmetic, serialization, or CUDA changes. All 234 installed runtime entries are checked against the frozen manifest. Public source comes from the already-published source distribution, without private development history, credentials, or weights. Generated packaging metadata and unrelated test harnesses are not part of this curated tree; the source-export manifest records the selection. Six CPU codec test modules are included.
 
