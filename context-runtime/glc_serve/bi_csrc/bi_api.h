@@ -55,6 +55,13 @@ struct BiKernelAttrs {
 cudaError_t bi_gemm_dense(int fmt, const __nv_bfloat16* x, int64_t ldx, int M, const BiDesc& d,
                           int S, __nv_bfloat16* y, int64_t ldy, float* ws, cudaStream_t st,
                           int tile);
+// Single-launch grouped M=1 MoE GEMV (e.g., 8 routed experts + 1 shared expert = 9 slots).
+// All slots must share uniform (N, K). x_slot_stride == 0 shares x[K] across all slots
+// (gate_up_proj); x_slot_stride == K indexes per-slot activations x[g*K .. (g+1)*K] (down_proj).
+// Produces bit-identical per-slot BF16 outputs y[num_slots][N] to calling bi_gemm_dense per slot.
+cudaError_t bi_gemv_m1_moe_grouped_dense(int fmt, const __nv_bfloat16* x, int64_t x_slot_stride,
+                                         const BiDesc* descs, int num_slots, int S,
+                                         __nv_bfloat16* y, float* ws, cudaStream_t st);
 // Decode-only twin of bi_gemm_kernel's weight path (same Drv<Ld<FMT>> start/load/dec, same
 // CTA row mapping, same split traversal), writing the decoded bf16 rows to out[N][K] instead of
 // feeding the MMA.  The G1 gate (bi_gate_tbe2.py) hashes its output against the census.

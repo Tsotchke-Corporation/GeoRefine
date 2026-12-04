@@ -757,7 +757,7 @@ bi_gemv_m1_k512_tbe2_kernel(const __nv_bfloat16* __restrict__ x, WDesc d,
 // directly into registers, multiplies by __ldg activations in FP32, reduces across 16 lanes
 // via butterfly shuffle, and uses deterministic single-launch last-arriver split-K reduce).
 template <int FMT, int KQT, int NW>
-__global__ void __launch_bounds__(32 * NW, 8)
+__global__ void __launch_bounds__(32 * NW, NW == 8 ? 6 : 8)
 bi_gemv_m1_tbe2_kernel(const __nv_bfloat16* __restrict__ x, WDesc d, int S,
                        __nv_bfloat16* __restrict__ y, float* __restrict__ ws,
                        unsigned int* __restrict__ cnt) {
@@ -834,6 +834,106 @@ bi_gemv_m1_tbe2_kernel(const __nv_bfloat16* __restrict__ x, WDesc d, int S,
       for (int ss = 1; ss < S; ++ss) t = __fadd_rn(t, ws[(int64_t)ss * d.N + nn]);
       if (d.bias) t = __fadd_rn(t, __bfloat162float(d.bias[nn]));
       y[nn] = __float2bfloat16_rn(t);
+    }
+  }
+}
+
+// 9-slot (up to 12-slot) single-launch grouped M=1 MoE GEMV (e.g., 8 routed + 1 shared expert).
+// Uses __grid_constant__ so dynamic indexing batch.d[blockIdx.z] reads directly from constant
+// parameter memory without spilling the descriptor array to local stack.
+// Every slot (blockIdx.z) executes the exact same register-only TBE2 decode + half-warp reduction
+// + optional deterministic split-K last-arriver reduce as bi_gemv_m1_tbe2_kernel, producing 100%
+// bit-identical per-slot BF16 outputs y[slot * N + row] while eliminating standalone launch floors.
+constexpr int BI_MOE_MAX_SLOTS = 12;
+struct BiMoEBatch {
+  WDesc d[BI_MOE_MAX_SLOTS];
+};
+static_assert(sizeof(BiMoEBatch) < 4096, "BiMoEBatch must fit within 4KB CUDA kernel params");
+
+template <int FMT, int KQT, int NW>
+__global__ void __launch_bounds__(32 * NW, NW == 8 ? 6 : 8)
+bi_gemv_m1_moe_grouped_tbe2_kernel(const __nv_bfloat16* __restrict__ x, int64_t x_slot_stride,
+                                   const __grid_constant__ BiMoEBatch batch, int S,
+                                   __nv_bfloat16* __restrict__ y, float* __restrict__ ws,
+                                   unsigned int* __restrict__ cnt) {
+  extern __shared__ __align__(16) unsigned char smraw[];
+  using D = Drv<Ld<FMT, KQT>>;
+  uint32_t* tab = reinterpret_cast<uint32_t*>(smraw);
+  constexpr int ROWS_PER_CTA = 2 * NW;
+  const int slot = blockIdx.z;
+  const WDesc& d = batch.d[slot];
+  const __nv_bfloat16* __restrict__ xs = x + (int64_t)slot * x_slot_stride;
+  __nv_bfloat16* __restrict__ ys = y + (int64_t)slot * d.N;
+  float* __restrict__ wss = ws ? (ws + (int64_t)slot * S * d.N) : nullptr;
+
+  const int n0 = blockIdx.x * ROWS_PER_CTA, s = blockIdx.y;
+  const int nch = d.K / CH;
+  const int c0 = (int)(((int64_t)s * nch) / S), c1 = (int)(((int64_t)(s + 1) * nch) / S);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int half = lane >> 4, j = lane & 15;
+  const int rowl = warp * 2 + half;
+  const int rowg = min(n0 + rowl, d.N - 1);
+
+  typename D::R raw;
+  typename D::C cur;
+  if constexpr (D::kTab > 0) {
+    D::prologue(d, tab);
+  }
+  if (c0 < c1) {
+    D::start(d, rowg, c0, lane, cur);
+    raw = D::load(d, rowg, c0 * CH + 8 * j, lane, cur);
+  }
+  if constexpr (D::kTab > 0) {
+    if constexpr (NW == 1) __syncwarp();
+    else __syncthreads();
+  }
+
+  float acc = 0.0f;
+  for (int c = c0; c < c1; ++c) {
+    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xs + c * CH + 8 * j));
+    const uint4 wv = D::dec(d, raw, rowg, c * CH + 8 * j, lane, j, cur, tab);
+    if (c + 1 < c1) {
+      raw = D::load(d, rowg, (c + 1) * CH + 8 * j, lane, cur);
+    }
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float2 xf = __bfloat1622float2(xp[q]);
+      const float2 wf = __bfloat1622float2(wp[q]);
+      acc = __fmaf_rn(wf.x, xf.x, acc);
+      acc = __fmaf_rn(wf.y, xf.y, acc);
+    }
+  }
+#pragma unroll
+  for (int off = 8; off >= 1; off >>= 1) {
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off, 16));
+  }
+  const int nn = n0 + rowl;
+  if (j == 0 && nn < d.N) {
+    if (S == 1) {
+      const float o = d.bias ? __fadd_rn(acc, __bfloat162float(d.bias[nn])) : acc;
+      ys[nn] = __float2bfloat16_rn(o);
+    } else {
+      wss[(int64_t)s * d.N + nn] = acc;
+    }
+  }
+  if (S > 1) {
+    __shared__ int is_last;
+    if constexpr (NW == 1) __syncwarp(); else __syncthreads();
+    __threadfence();
+    if (threadIdx.x == 0) {
+      const size_t tid_cnt = (size_t)slot * gridDim.x + blockIdx.x;
+      unsigned int prev = atomicAdd(&cnt[tid_cnt], 1u);
+      is_last = (prev == (unsigned int)(S - 1)) ? 1 : 0;
+      if (is_last) cnt[tid_cnt] = 0u;
+    }
+    if constexpr (NW == 1) __syncwarp(); else __syncthreads();
+    if (is_last && j == 0 && nn < d.N) {
+      float t = wss[nn];
+      for (int ss = 1; ss < S; ++ss) t = __fadd_rn(t, wss[(int64_t)ss * d.N + nn]);
+      if (d.bias) t = __fadd_rn(t, __bfloat162float(d.bias[nn]));
+      ys[nn] = __float2bfloat16_rn(t);
     }
   }
 }
@@ -1259,6 +1359,30 @@ inline cudaError_t launch_fmt(const __nv_bfloat16* x, int64_t ldx, int M, const 
   cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess || S == 1) return e;
   bi_reduce_kernel<<<dim3((d.N + 255) / 256, M), 256, 0, st>>>(ws, S, M, d.N, d.bias, y, ldy);
+  return cudaGetLastError();
+}
+
+template <int FMT, int KQT>
+inline cudaError_t launch_moe_grouped_m1(const __nv_bfloat16* x, int64_t x_slot_stride,
+                                         const BiDesc* descs, int num_slots, int S,
+                                         __nv_bfloat16* y, float* ws, cudaStream_t st) {
+  if (!descs || num_slots < 1 || num_slots > BI_MOE_MAX_SLOTS || S < 1) return cudaErrorInvalidValue;
+  const int N = descs[0].N, K = descs[0].K;
+  if (N <= 0 || K <= 0 || (K % CH) != 0 || S > K / CH) return cudaErrorInvalidValue;
+  BiMoEBatch batch{};
+  for (int g = 0; g < num_slots; ++g) {
+    if (descs[g].N != N || descs[g].K != K) return cudaErrorInvalidValue;
+    batch.d[g] = to_wdesc(descs[g]);
+  }
+  constexpr size_t TAB = (size_t)Drv<Ld<FMT, KQT>>::kTab;
+  // NW=4 achieves 0 bytes stack/spill (63 regs) and 256 CTAs/slot (2,304 CTAs for 9x2048x512),
+  // strictly outperforming NW=8 which spills 32 bytes at 40 regs/thread on sm_120.
+  constexpr int NW = 4;
+  constexpr int RPC = 2 * NW;
+  dim3 grid((N + RPC - 1) / RPC, S, num_slots);
+  unsigned int* cnt = S > 1 ? nr1_tile_counters((size_t)grid.x * num_slots) : nullptr;
+  bi_gemv_m1_moe_grouped_tbe2_kernel<FMT, KQT, NW><<<grid, 32 * NW, TAB, st>>>(
+      x, x_slot_stride, batch, S, y, ws, cnt);
   return cudaGetLastError();
 }
 
