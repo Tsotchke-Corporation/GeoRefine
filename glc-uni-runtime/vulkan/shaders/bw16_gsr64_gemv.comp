@@ -1,0 +1,87 @@
+#version 450
+/*
+ * GLC-U (GLC-UNI1) Vulkan Compute Fused BW16 GSR-64 Decode GEMV
+ * Vendor-agnostic (Intel Arc/Iris Xe, AMD RDNA/CDNA, NVIDIA, Apple MoltenVK).
+ * Uses pure uint32 storage buffer reads (zero 8-bit storage extensions required).
+ */
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ZCodesBuf { uint z_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer CidBuf    { uint cid_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ScalesBuf { float scales[]; };
+layout(std430, set = 0, binding = 3) readonly buffer XBuf      { float x[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint batch;
+    uint out_features;
+    uint in_features;
+    float delta;
+} pc;
+
+const uint RM14_MASKS[32] = uint[32](
+    0x0000u, 0xAAAAu, 0xCCCCu, 0x6666u, 0xF0F0u, 0x5A5Au, 0x3C3Cu, 0x9696u,
+    0xFF00u, 0x55AAu, 0x33CCu, 0x9966u, 0x0FF0u, 0xA55Au, 0xC33Cu, 0x6996u,
+    0xFFFFu, 0x5555u, 0x3333u, 0x9999u, 0x0F0Fu, 0xA5A5u, 0xC3C3u, 0x6969u,
+    0x00FFu, 0xAA55u, 0xCC33u, 0x6699u, 0xF00Fu, 0x5AA5u, 0x3CC3u, 0x9669u
+);
+
+shared float s_red[4][32];
+
+uint read_u8_cid(uint byte_idx) {
+    return (cid_u32[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+float unpack_i8(uint word, uint byte_lane) {
+    int v = bitfieldExtract(int(word), int(byte_lane * 8u), 8);
+    return float(v);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint rloc = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.x * 4u + rloc;
+    uint b    = gl_WorkGroupID.y;
+
+    float acc = 0.0;
+    if (row < pc.out_features && b < pc.batch) {
+        uint n_blocks16 = pc.in_features >> 4;
+        uint n_groups64 = pc.in_features >> 6;
+        uint z_row_u32  = row * (pc.in_features >> 2);
+        uint cid_row    = row * n_blocks16;
+        uint sc_row     = row * n_groups64;
+        uint x_row      = b * pc.in_features;
+
+        for (uint blk = lane; blk < n_blocks16; blk += 32u) {
+            uint cid = read_u8_cid(cid_row + blk) & 31u;
+            uint mask = RM14_MASKS[cid];
+            float sc = scales[sc_row + (blk >> 2)] * pc.delta;
+            uint zb = z_row_u32 + blk * 4u;
+            uint kb = x_row + blk * 16u;
+
+            float blk_acc = 0.0;
+            for (uint w = 0u; w < 4u; ++w) {
+                uint zword = z_u32[zb + w];
+                uint k0 = kb + w * 4u;
+                uint m0 = w * 4u;
+                blk_acc = fma(2.0 * unpack_i8(zword, 0u) + float((mask >> (m0 + 0u)) & 1u), x[k0 + 0u], blk_acc);
+                blk_acc = fma(2.0 * unpack_i8(zword, 1u) + float((mask >> (m0 + 1u)) & 1u), x[k0 + 1u], blk_acc);
+                blk_acc = fma(2.0 * unpack_i8(zword, 2u) + float((mask >> (m0 + 2u)) & 1u), x[k0 + 2u], blk_acc);
+                blk_acc = fma(2.0 * unpack_i8(zword, 3u) + float((mask >> (m0 + 3u)) & 1u), x[k0 + 3u], blk_acc);
+            }
+            acc = fma(blk_acc, sc, acc);
+        }
+    }
+
+    s_red[rloc][lane] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (lane < s) {
+            s_red[rloc][lane] += s_red[rloc][lane + s];
+        }
+        barrier();
+    }
+    if (lane == 0u && row < pc.out_features && b < pc.batch) {
+        y[b * pc.out_features + row] = s_red[rloc][0];
+    }
+}

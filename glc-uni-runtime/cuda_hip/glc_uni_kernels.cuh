@@ -13,13 +13,20 @@
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
   #include <hip/hip_runtime.h>
   #define GLC_GPU_STREAM_T hipStream_t
-  #define GLC_GPU_WARP_SIZE 64
-  #define GLC_SHFL_DOWN(val, offset) __shfl_down((val), (offset))
+  /* Fixed 32-lane sub-warp width runs identically on AMD RDNA (wave32) and CDNA (wave64). */
+  #define GLC_GPU_WARP_SIZE 32
+  #define GLC_SHFL_DOWN(val, offset) __shfl_down((val), (offset), 32)
+  #define GLC_SHFL_XOR(val, offset)  __shfl_xor((val), (offset), 32)
+  #define GLC_GPU_GET_LAST_ERROR()   hipGetLastError()
+  #define GLC_GPU_SUCCESS            hipSuccess
 #else
   #include <cuda_runtime.h>
   #define GLC_GPU_STREAM_T cudaStream_t
   #define GLC_GPU_WARP_SIZE 32
   #define GLC_SHFL_DOWN(val, offset) __shfl_down_sync(0xFFFFFFFFu, (val), (offset))
+  #define GLC_SHFL_XOR(val, offset)  __shfl_xor_sync(0xFFFFFFFFu, (val), (offset))
+  #define GLC_GPU_GET_LAST_ERROR()   cudaGetLastError()
+  #define GLC_GPU_SUCCESS            cudaSuccess
 #endif
 
 #if defined(_WIN32) || defined(__CYGWIN__)

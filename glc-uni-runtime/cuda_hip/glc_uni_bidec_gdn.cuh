@@ -9,7 +9,13 @@
 #define GLC_UNI_BIDEC_GDN_CUH
 
 #include <stdint.h>
-#include <cuda_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  #include <hip/hip_runtime.h>
+  #define GLC_BIDEC_STREAM_T hipStream_t
+#else
+  #include <cuda_runtime.h>
+  #define GLC_BIDEC_STREAM_T cudaStream_t
+#endif
 
 #if defined(_WIN32) || defined(__CYGWIN__)
   #define GLC_BIDEC_EXPORT __declspec(dllexport)
@@ -36,7 +42,7 @@ GLC_BIDEC_EXPORT int glc_uni_gpu_launch_bidec_gdn_conv_bf16(
     int C,
     int HN,
     int maxseq,
-    cudaStream_t stream
+    GLC_BIDEC_STREAM_T stream
 );
 
 /* 48-layer exact FP32 recurrent Gated-DeltaNet (GDN) + gated RMSNorm (BF16 I/O, FP32 state). */
@@ -61,7 +67,7 @@ GLC_BIDEC_EXPORT int glc_uni_gpu_launch_bidec_gdn_recur_bf16(
     float eps,
     int nkh_rep,
     int maxseq,
-    cudaStream_t stream
+    GLC_BIDEC_STREAM_T stream
 );
 
 #ifdef __cplusplus

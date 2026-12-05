@@ -63,10 +63,12 @@ if(GLC_UNI_BUILD_PACKAGE)
   target_link_libraries(glc_mixed128_package_probe PRIVATE glc_mixed128_package)
 endif()
 
-option(GLC_UNI_BUILD_CUDA "Build NVIDIA mixed ternary device kernels" OFF)
-option(GLC_UNI_BUILD_HIP "Build AMD mixed ternary device kernels" OFF)
+option(GLC_UNI_BUILD_CUDA "Build NVIDIA CUDA device kernels (BW16, GLC-KV, GDN, mixed128)" OFF)
+option(GLC_UNI_BUILD_HIP "Build AMD ROCm/HIP device kernels (BW16, GLC-KV, GDN, mixed128)" OFF)
+option(GLC_UNI_BUILD_VULKAN "Build cross-vendor Vulkan 1.1 Compute kernels (Intel Arc/Xe, AMD, NVIDIA, Apple MoltenVK)" OFF)
+option(GLC_UNI_BUILD_METAL "Build native Apple Silicon Metal compute kernels (macOS)" OFF)
 if(GLC_UNI_BUILD_CUDA AND GLC_UNI_BUILD_HIP)
-  message(FATAL_ERROR "Select one device compiler per build directory")
+  message(FATAL_ERROR "Select one of CUDA or HIP per build directory")
 endif()
 if(GLC_UNI_BUILD_CUDA OR GLC_UNI_BUILD_HIP)
   if(GLC_UNI_BUILD_HIP)
@@ -74,7 +76,13 @@ if(GLC_UNI_BUILD_CUDA OR GLC_UNI_BUILD_HIP)
       message(FATAL_ERROR "HIP language support requires CMake 3.21")
     endif()
     enable_language(HIP)
-    set_source_files_properties(cuda_hip/glc_mixed128.cu PROPERTIES LANGUAGE HIP)
+    set_source_files_properties(
+      cuda_hip/glc_mixed128.cu
+      cuda_hip/glc_uni_kernels.cu
+      cuda_hip/glc_kv_cache.cu
+      cuda_hip/glc_uni_bidec_gdn.cu
+      PROPERTIES LANGUAGE HIP
+    )
   else()
     enable_language(CUDA)
   endif()
@@ -83,8 +91,47 @@ if(GLC_UNI_BUILD_CUDA OR GLC_UNI_BUILD_HIP)
   if(GLC_UNI_BUILD_CUDA)
     add_library(glc_uni_cuda SHARED cuda_hip/glc_uni_kernels.cu cuda_hip/glc_kv_cache.cu)
     set_target_properties(glc_uni_cuda PROPERTIES CUDA_STANDARD 17)
-    add_library(glc_uni_bidec_gdn SHARED cuda_hip/glc_uni_bidec_gdn.cu)
-    set_target_properties(glc_uni_bidec_gdn PROPERTIES CUDA_STANDARD 17)
+  else()
+    add_library(glc_uni_hip SHARED cuda_hip/glc_uni_kernels.cu cuda_hip/glc_kv_cache.cu)
+    set_target_properties(glc_uni_hip PROPERTIES HIP_STANDARD 17)
+  endif()
+  add_library(glc_uni_bidec_gdn SHARED cuda_hip/glc_uni_bidec_gdn.cu)
+  set_target_properties(glc_uni_bidec_gdn PROPERTIES CUDA_STANDARD 17 HIP_STANDARD 17)
+endif()
+
+if(GLC_UNI_BUILD_VULKAN)
+  find_package(Vulkan REQUIRED)
+  find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
+  set(GLC_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/vulkan_spv")
+  file(MAKE_DIRECTORY "${GLC_VK_GEN_DIR}")
+  set(GLC_VK_SHADERS
+    bw16_gsr64_gemv
+    bw16_huff_gsr64_gemv
+    glc_kv_flash_decode_gqa
+    mixed128_gemv
+  )
+  set(GLC_VK_SPV_HEADERS)
+  foreach(SH IN LISTS GLC_VK_SHADERS)
+    set(SH_SRC "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/${SH}.comp")
+    set(SH_HDR "${GLC_VK_GEN_DIR}/${SH}_spv.h")
+    add_custom_command(
+      OUTPUT "${SH_HDR}"
+      COMMAND "${GLSLANG_VALIDATOR}" -V --target-env vulkan1.1 --vn "${SH}_spv" "${SH_SRC}" -o "${SH_HDR}"
+      DEPENDS "${SH_SRC}"
+      COMMENT "Compiling Vulkan SPIR-V shader ${SH}.comp"
+    )
+    list(APPEND GLC_VK_SPV_HEADERS "${SH_HDR}")
+  endforeach()
+  add_library(glc_uni_vulkan SHARED vulkan/glc_uni_vulkan.c ${GLC_VK_SPV_HEADERS})
+  target_include_directories(glc_uni_vulkan PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vulkan" PRIVATE "${GLC_VK_GEN_DIR}")
+  target_link_libraries(glc_uni_vulkan PUBLIC Vulkan::Vulkan)
+  if(NOT MSVC)
+    target_compile_options(glc_uni_vulkan PRIVATE -O3 -fPIC -Wall -Wextra -Werror)
+  endif()
+  add_executable(glc_uni_vulkan_parity_test vulkan/tests/test_vulkan_parity.c)
+  target_link_libraries(glc_uni_vulkan_parity_test PRIVATE glc_uni_vulkan)
+  if(NOT MSVC AND NOT APPLE)
+    target_link_libraries(glc_uni_vulkan_parity_test PRIVATE m)
   endif()
 endif()
 
@@ -101,4 +148,26 @@ if(GLC_UNI_CHECK_LINUX_LINK)
       target_link_options(${library} PRIVATE "LINKER:-z,defs")
     endif()
   endforeach()
+endif()
+
+if(GLC_UNI_BUILD_METAL)
+  if(NOT APPLE)
+    message(FATAL_ERROR "GLC_UNI_BUILD_METAL is supported on Apple platforms only")
+  endif()
+  enable_language(OBJCXX)
+  set(GLC_MTL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/metal_gen")
+  file(MAKE_DIRECTORY "${GLC_MTL_GEN_DIR}")
+  set(GLC_MTL_HDR "${GLC_MTL_GEN_DIR}/glc_uni_metal_src.h")
+  add_custom_command(
+    OUTPUT "${GLC_MTL_HDR}"
+    COMMAND "${CMAKE_COMMAND}" -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/metal/glc_uni_metal.metal -DDST=${GLC_MTL_HDR} -P ${CMAKE_CURRENT_SOURCE_DIR}/metal/embed_msl.cmake
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/glc_uni_metal.metal"
+    COMMENT "Embedding Apple Metal shader source glc_uni_metal.metal"
+  )
+  add_library(glc_uni_metal SHARED metal/glc_uni_metal.mm ${GLC_MTL_HDR})
+  target_include_directories(glc_uni_metal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/metal" PRIVATE "${GLC_MTL_GEN_DIR}")
+  target_compile_options(glc_uni_metal PRIVATE -O3 -std=c++17 -fobjc-arc -Wall -Wextra -Werror)
+  target_link_libraries(glc_uni_metal PUBLIC "-framework Metal" "-framework Foundation")
+  add_executable(glc_uni_metal_parity_test metal/tests/test_metal_parity.c)
+  target_link_libraries(glc_uni_metal_parity_test PRIVATE glc_uni_metal)
 endif()

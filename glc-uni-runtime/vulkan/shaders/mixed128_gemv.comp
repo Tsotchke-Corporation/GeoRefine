@@ -1,0 +1,150 @@
+#version 450
+/*
+ * GLC-U Vulkan Compute Fused mixed128 (3-mode ternary, group-128) Decode GEMV
+ * Exact match to glc_mixed128.c / glc_mixed128.cu (Selenite-Focal).
+ */
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer DataBuf    { uint data_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ModesBuf   { uint modes_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer OffsetsBuf { uint offsets[]; };
+layout(std430, set = 0, binding = 3) readonly buffer XBuf       { float x[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer YBuf      { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint batch;
+    uint rows;
+    uint cols;
+} pc;
+
+shared float s_red[4][32];
+
+uint read_data_u8(uint byte_idx) {
+    return (data_u32[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+float read_data_f16(uint byte_idx) {
+    uint b0 = read_data_u8(byte_idx);
+    uint b1 = read_data_u8(byte_idx + 1u);
+    return unpackHalf2x16(b0 | (b1 << 8)).x;
+}
+
+uint read_mode_2bit(uint grp_idx) {
+    uint b = (modes_u32[grp_idx >> 4] >> (((grp_idx >> 2) & 3u) * 8u)) & 0xFFu;
+    return (b >> ((grp_idx & 3u) * 2u)) & 3u;
+}
+
+void decode_m2_byte(uint b, out float t0, out float t1, out float t2, out float t3, out float t4) {
+    uint q0 = (b * 171u) >> 9;
+    t0 = float(int(b - q0 * 3u) - 1);
+    uint q1 = (q0 * 171u) >> 9;
+    t1 = float(int(q0 - q1 * 3u) - 1);
+    uint q2 = (q1 * 171u) >> 9;
+    t2 = float(int(q1 - q2 * 3u) - 1);
+    uint q3 = (q2 * 171u) >> 9;
+    t3 = float(int(q2 - q3 * 3u) - 1);
+    uint q4 = (q3 * 171u) >> 9;
+    t4 = float(int(q3 - q4 * 3u) - 1);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint rloc = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.x * 4u + rloc;
+    uint b    = gl_WorkGroupID.y;
+
+    float acc = 0.0;
+    if (row < pc.rows && b < pc.batch) {
+        uint groups_per_row = (pc.cols + 127u) >> 7;
+        uint grp_base = row * groups_per_row;
+        uint byte_off = offsets[row];
+        uint x_base   = b * pc.cols;
+
+        for (uint g = 0u; g < groups_per_row; ++g) {
+            uint mode = read_mode_2bit(grp_base + g);
+            float scale = read_data_f16(byte_off);
+            uint pay = byte_off + 2u;
+            uint k0 = g * 128u + lane * 4u;
+
+            float x0 = (k0 + 0u < pc.cols) ? x[x_base + k0 + 0u] : 0.0;
+            float x1 = (k0 + 1u < pc.cols) ? x[x_base + k0 + 1u] : 0.0;
+            float x2 = (k0 + 2u < pc.cols) ? x[x_base + k0 + 2u] : 0.0;
+            float x3 = (k0 + 3u < pc.cols) ? x[x_base + k0 + 3u] : 0.0;
+
+            float d = 0.0;
+            if (mode == 1u) {
+                uint bit = lane * 5u;
+                uint bi = bit >> 3;
+                uint sh = bit & 7u;
+                uint word = ((read_data_u8(pay + bi) | (read_data_u8(pay + bi + 1u) << 8)) >> sh) & 31u;
+                uint zero = word >> 3;
+                float s0 = ((word & 1u) != 0u) ? 1.0 : -1.0;
+                float s1 = ((word & 2u) != 0u) ? 1.0 : -1.0;
+                float s2 = ((word & 4u) != 0u) ? 1.0 : -1.0;
+                float w0 = (zero == 0u) ? 0.0 : s0;
+                float w1 = (zero == 1u) ? 0.0 : ((zero == 0u) ? s0 : s1);
+                float w2 = (zero == 2u) ? 0.0 : ((zero <= 1u) ? s1 : s2);
+                float w3 = (zero == 3u) ? 0.0 : s2;
+                d = fma(w0, x0, fma(w1, x1, fma(w2, x2, w3 * x3)));
+                byte_off += 22u;
+            } else if (mode == 2u) {
+                uint l0 = lane * 4u;
+                uint b0 = (l0 * 205u) >> 10;
+                uint r0 = l0 - b0 * 5u;
+                float a0, a1, a2, a3, a4;
+                decode_m2_byte(read_data_u8(pay + b0), a0, a1, a2, a3, a4);
+                float tA[5] = float[5](a0, a1, a2, a3, a4);
+                if (r0 <= 1u) {
+                    d = fma(tA[r0], x0, fma(tA[r0 + 1u], x1, fma(tA[r0 + 2u], x2, tA[r0 + 3u] * x3)));
+                } else {
+                    float c0, c1, c2, c3, c4;
+                    decode_m2_byte(read_data_u8(pay + b0 + 1u), c0, c1, c2, c3, c4);
+                    float tB[5] = float[5](c0, c1, c2, c3, c4);
+                    float w0 = tA[r0];
+                    float w1 = (r0 + 1u < 5u) ? tA[r0 + 1u] : tB[r0 - 4u];
+                    float w2 = (r0 + 2u < 5u) ? tA[r0 + 2u] : tB[r0 - 3u];
+                    float w3 = (r0 + 3u < 5u) ? tA[r0 + 3u] : tB[r0 - 2u];
+                    d = fma(w0, x0, fma(w1, x1, fma(w2, x2, w3 * x3)));
+                }
+                byte_off += 28u;
+            } else {
+                uint blk = lane >> 2;
+                uint sub = lane & 3u;
+                uint bit = blk * 19u;
+                uint bi = bit >> 3;
+                uint sh = bit & 7u;
+                uint raw = read_data_u8(pay + bi)
+                         | (read_data_u8(pay + bi + 1u) << 8)
+                         | (read_data_u8(pay + bi + 2u) << 16)
+                         | (read_data_u8(pay + bi + 3u) << 24);
+                uint rank = (raw >> sh) & 0x7FFFFu;
+                for (uint s = 0u; s < 3u; ++s) {
+                    if (s < sub) rank = rank / 24u;
+                }
+                uint id = rank % 24u;
+                uint sup = id >> 2;
+                uint first = (sup < 3u) ? 0u : ((sup < 5u) ? 1u : 2u);
+                uint second = (sup < 3u) ? (sup + 1u) : ((sup < 5u) ? (sup - 1u) : 3u);
+                float s0 = ((id & 1u) != 0u) ? 1.0 : -1.0;
+                float s1 = ((id & 2u) != 0u) ? 1.0 : -1.0;
+                float w0 = (first == 0u) ? s0 : 0.0;
+                float w1 = (first == 1u) ? s0 : ((second == 1u) ? s1 : 0.0);
+                float w2 = (first == 2u) ? s0 : ((second == 2u) ? s1 : 0.0);
+                float w3 = (second == 3u) ? s1 : 0.0;
+                d = fma(w0, x0, fma(w1, x1, fma(w2, x2, w3 * x3)));
+                byte_off += 21u;
+            }
+            acc = fma(d, scale, acc);
+        }
+    }
+
+    s_red[rloc][lane] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (lane < s) s_red[rloc][lane] += s_red[rloc][lane + s];
+        barrier();
+    }
+    if (lane == 0u && row < pc.rows && b < pc.batch) {
+        y[b * pc.rows + row] = s_red[rloc][0];
+    }
+}
