@@ -1,9 +1,10 @@
 /*
- * GLC-U (GLC-UNI1) <-> Eshkol Native C ABI Bridge
+ * GLC-U (GLC-UNI1) <-> Eshkol v1.4.0-connection Native C ABI Bridge
  *
- * Zero-Python, zero-JAX extern "C" entry points matching Eshkol's exact
+ * Zero-Python, zero-JAX extern "C" entry points matching Eshkol v1.4.0-connection's
  * lib/core/runtime_tensor_quant.cpp tensor element convention (int64_t*
- * carrying IEEE-754 f64 bit patterns) for LLVM-generated Eshkol code and
+ * carrying IEEE-754 f64 bit patterns) and inc/eshkol/runtime_kernels.h
+ * EshkolKernelAlloc allocator ABI for LLVM-generated Eshkol code and
  * semiclassical_qllm runtimes.
  */
 #ifndef GLC_UNI_ESHKOL_H
@@ -74,11 +75,14 @@ GLC_UNI_API int eshkol_glc_uni_gemv_palette4_esc_bf16_f64(
 );
 
 /*
- * Arena allocator callback matching Eshkol inc/eshkol/runtime_kernels.h.
- * Never retain returned OALR pointers across nested-region exit; caller may pass
- * NULL to fall back to scoped stack/malloc scratch freed before return.
+ * Arena allocator callback matching official Eshkol v1.4.0-connection
+ * inc/eshkol/runtime_kernels.h (returns storage aligned for any scalar, or NULL;
+ * zero bytes are never requested; no kernel retains context). Caller may pass
+ * NULL to fall back to scoped malloc scratch freed before return.
  */
-typedef void *(*EshkolKernelAlloc)(void *ctx, size_t bytes, size_t align);
+#ifndef ESHKOL_RUNTIME_KERNELS_H
+typedef void *(*EshkolKernelAlloc)(void *context, size_t bytes);
+#endif
 
 /* Fused qLLM Hamilton Quaternion GEMV operating directly on Eshkol f64 tensor bit buffers. */
 GLC_UNI_API int eshkol_glc_uni_gemv_quaternion_bf16_f64(
@@ -94,7 +98,7 @@ GLC_UNI_API int eshkol_glc_uni_gemv_quaternion_bf16_f64(
 
 /*
  * Phase 1 Eshkol FFI: Fused RMSNorm + GSR-64 FWHT64 over IEEE-754 f64 bit patterns.
- * Matches Eshkol v1.4.0 object ABI v1 (-fno-exceptions, -ffp-contract=off).
+ * Matches Eshkol v1.4.0-connection object ABI v1 (-fno-exceptions, -ffp-contract=off).
  */
 GLC_UNI_API int eshkol_glc_uni_rmsnorm_fwht64_f64(
     const int64_t *x_f64_bits,
@@ -134,7 +138,7 @@ GLC_UNI_API int eshkol_glc_uni_gemv_bw16_huff_lowrank_f64(
 
 /*
  * Eshkol FFI: Native group-128 mixed-ternary linear projection over IEEE-754 f64 bit buffers.
- * Zero-Python, zero-dense-weight path for Selenite (<6.2 GB) mixed128 models in Eshkol v1.4.0.
+ * Zero-Python, zero-dense-weight path for Selenite (<6.2 GB) mixed128 models in Eshkol v1.4.0-connection.
  * dims_3 = {batch, rows (out_features), cols (in_features)}.
  */
 GLC_UNI_API int eshkol_glc_mixed128_linear_f64(

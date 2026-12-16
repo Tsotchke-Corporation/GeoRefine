@@ -1,6 +1,6 @@
 # GeoRefine v1.2.0 Release Guide (GLC-UNI1 Runtime)
 
-GeoRefine v1.2.0 adds the standalone C17, CUDA, HIP, and Eshkol v1.4.0 decode runtime in [`glc-uni-runtime/`](../glc-uni-runtime/) for unified GeoRefine containers (`.glcu`, header `GLC-UNI1`), mixed-precision weight decoding, and compressed key-value (KV) cache attention.
+GeoRefine v1.2.0 adds the standalone C17, CUDA, HIP, and Eshkol v1.4.0-connection decode runtime in [`glc-uni-runtime/`](../glc-uni-runtime/) for unified GeoRefine containers (`.glcu`, header `GLC-UNI1`), mixed-precision weight decoding, and compressed key-value (KV) cache attention.
 
 ## Runtime Architecture
 
@@ -8,7 +8,7 @@ The runtime separates container parsing, weight decoding, KV-cache quantization,
 
 | Target | Source Files | Function |
 |---|---|---|
-| `glc_uni_core` | `glc_uni_core.c`, `glc_uni_eshkol.c`, `glc_mixed128.c`, `glc_kv_cache.c` | C17 `.glcu` container parser, verifier, `BW16` and `mixed128` CPU decoders, group-32 KV-cache reference, and Eshkol v1.4.0 FFI |
+| `glc_uni_core` | `glc_uni_core.c`, `glc_uni_eshkol.c`, `glc_mixed128.c`, `glc_kv_cache.c` | C17 `.glcu` container parser, verifier, `BW16` and `mixed128` CPU decoders, group-32 KV-cache reference, and Eshkol v1.4.0-connection FFI |
 | `glc_uni_cuda` | `cuda_hip/glc_uni_kernels.cu`, `cuda_hip/glc_kv_cache.cu` | CUDA `BW16` matrix-vector decode (`bw16_gsr64`) and fused group-32 GLC KV-cache GQA flash-decode |
 | `glc_mixed128_gpu` | `cuda_hip/glc_mixed128.cu` | CUDA and HIP `mixed128` matrix-vector decode and fused SwiGLU projection kernels |
 | `glc_uni_bidec_gdn` | `cuda_hip/glc_uni_bidec_gdn.cu` | CUDA bidirectional decode kernels for Gated DeltaNet (`GDN`) linear-attention layers |

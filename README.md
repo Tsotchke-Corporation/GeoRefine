@@ -79,7 +79,7 @@ Built via Tsotchke Corporation's 5-stage Full-BF16 MPOA directly on official `Qw
 
 ## Unified GLC-UNI1 Decode Runtime (C17, CUDA, HIP, and Eshkol)
 
-The [`glc-uni-runtime/`](glc-uni-runtime/) directory provides the standalone C17, CUDA, HIP, and Eshkol v1.4.0 decode runtime for unified GeoRefine containers (`.glcu`, header `GLC-UNI1`) and mixed-precision tensors powering the `Facet` and `Focal` tiers. It compiles with `-Wall -Wextra -Werror` and requires no Python runtime for weight or key-value (KV) cache decoding.
+The [`glc-uni-runtime/`](glc-uni-runtime/) directory provides the standalone C17, CUDA, HIP, and Eshkol v1.4.0-connection decode runtime for unified GeoRefine containers (`.glcu`, header `GLC-UNI1`) and mixed-precision tensors powering the `Facet` and `Focal` tiers. It compiles with `-Wall -Wextra -Werror` and requires no Python runtime for weight or key-value (KV) cache decoding.
 
 - [Runtime source and CMake build guide](glc-uni-runtime/README.md)
 - [v1.2.0 release guide and Selenite tier definitions](docs/glc-uni-v1.2.0-release.md)
@@ -90,7 +90,7 @@ Summary of verified runtime and reference artifact measurements:
 - **Reference multimodal archive (`Selenite-Qwen3.8-27B-Facet`):** Derived from `Qwen/Qwen3.8-27B` (`1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`), the `.glcu` archive measures `20,943,842,243 bytes` (`20.944 GB`) against `54,713,457,120 bytes` (`54.713 GB`) in BF16 (`2.6124x` smaller, `5.47 bits per weight`). Roundtrip verification matched `1,184 of 1,184` tensors bit-exact in `640.24 seconds`, including all `333 of 333` `model.visual.*` vision-tower tensors, and `63 of 63` evaluated layers passed the pre-registered FP32 sparse autoencoder (SAE) preservation gate (`L1` through `L63 >= 0.975`, `L64` telemetry).
 - **Container and weight decode:** `glc_uni_core` parses and verifies `.glcu` archives and decodes block-width 16 (`BW16`) and `mixed128` weight blocks on CPU, while `glc_uni_cuda` and `glc_mixed128_gpu` provide the matching CUDA and HIP matrix-vector kernels. On an NVIDIA A100 GPU, the `bw16_gsr64` four-warp vectorized GEMV kernel measured `0.1034 ms`, which is `1.37x` faster than cuBLAS BF16 on the same geometry.
 - **Compressed KV-cache decode:** `glc_kv_cache` implements group-32 mixed-precision KV quantization and fused grouped-query attention (GQA) flash-decode in C17 and CUDA. On `Qwen3.8-27B` GQA geometry (`24` query heads, `4` KV heads, head dimension `256`), `K4/V4` measured `0.99175` cosine similarity against FP32 attention (`3.58e-7` maximum fused error) while reducing 262K-context KV storage by `3.56x` (`17.18 GB` to `4.83 GB`).
-- **Gated DeltaNet and Eshkol FFI:** `glc_uni_bidec_gdn` provides bidirectional CUDA decode for Gated DeltaNet layers, and `glc_uni_eshkol` exposes zero-Python C17 FFI entry points (`eshkol_glc_mixed128_linear_f64` and `eshkol_glc_mixed128_embedding_f64`) for Eshkol v1.4.0.
+- **Gated DeltaNet and Eshkol FFI:** `glc_uni_bidec_gdn` provides bidirectional CUDA decode for Gated DeltaNet layers, and `glc_uni_eshkol` exposes zero-Python C17 FFI entry points (`eshkol_glc_uni_gemv_bw16_huff_f64`, `eshkol_glc_uni_rmsnorm_fwht64_f64`, `eshkol_glc_mixed128_linear_f64`, and `eshkol_glc_mixed128_embedding_f64`) aligned with the official **Eshkol v1.4.0-connection** `EshkolKernelAlloc` / `EshkolKernelArena` ABI (`inc/eshkol/runtime_kernels.h`).
 
 ## Context Codec v2 (Selenite Clear Tier, Linux CUDA)
 
@@ -121,7 +121,7 @@ The compressed PyTorch reference loader also ran the full model's text and minim
 |---|---|---|
 | [`georefine-runtime/`](georefine-runtime/) | `georefine-runtime` 0.1.0 | Unified zero-lock-in plugin & Metal/CUDA codec runtime (`E4M8` Clear + `BW16-Pack6` Facet) for stock vLLM, SGLang, `mlx-lm`, and `transformers` |
 | [`upstream/llama_cpp_e4m8_bw16/`](upstream/llama_cpp_e4m8_bw16/) | `llama.cpp` GGML patch kit | Native `GGML_TYPE_Q_E4M8` & `GGML_TYPE_Q_BW16_PACK6` CPU, CUDA, and Metal kernels for `llama.cpp`, Ollama, and LM Studio |
-| [`glc-uni-runtime/`](glc-uni-runtime/) | `glc_uni_core` / `glc_uni_cuda` | Standalone C17, CUDA, HIP, and Eshkol v1.4.0 decode runtime for `.glcu` (`GLC-UNI1`), `BW16`, `mixed128`, `GDN`, and compressed GLC KV-cache (`Facet` / `Focal` tiers) |
+| [`glc-uni-runtime/`](glc-uni-runtime/) | `glc_uni_core` / `glc_uni_cuda` | Standalone C17, CUDA, HIP, and Eshkol v1.4.0-connection decode runtime for `.glcu` (`GLC-UNI1`), `BW16`, `mixed128`, `GDN`, and compressed GLC KV-cache (`Facet` / `Focal` tiers) |
 | [`context-runtime/`](context-runtime/) | `georefine-context-fast-runtime` 0.1.1+cu129 | Linux CUDA Context codec v2 source and reproducible build (`Clear` tier) |
 | [`release/`](release/) | `glc-loader` 1.1.1 | Portable TBE1.x loader, CUDA FastSession, CPU reference, model tooling (`Qwen3.8-27B-GeoRefine-TBE`) |
 | [`release/georefine-verify/`](release/georefine-verify/) | `georefine-verify` 1.1.2 | Independent CPU bit-exact verifier and BF16 exporter |

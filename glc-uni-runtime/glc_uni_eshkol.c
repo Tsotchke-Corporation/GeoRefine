@@ -1,6 +1,7 @@
 /*
- * GLC-U (GLC-UNI1) <-> Eshkol Native C ABI Bridge Implementation
- * ISO C17, zero external dependencies, matches lib/core/runtime_tensor_quant.cpp.
+ * GLC-U (GLC-UNI1) <-> Eshkol v1.4.0-connection Native C ABI Bridge Implementation
+ * ISO C17, zero external dependencies, matches lib/core/runtime_tensor_quant.cpp
+ * and inc/eshkol/runtime_kernels.h.
  */
 #include "glc_uni_eshkol.h"
 
@@ -199,7 +200,7 @@ GLC_UNI_API int eshkol_glc_uni_gemv_quaternion_bf16_f64(
 static inline void *eshkol_scratch_alloc(EshkolKernelAlloc alloc_fn, void *alloc_ctx, size_t bytes, int *used_malloc) {
     if (alloc_fn) {
         *used_malloc = 0;
-        return alloc_fn(alloc_ctx, bytes, 16u);
+        return alloc_fn(alloc_ctx, bytes);
     }
     *used_malloc = 1;
     return malloc(bytes);
