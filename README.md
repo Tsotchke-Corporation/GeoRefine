@@ -44,10 +44,10 @@ Measured on **NVIDIA RTX PRO 6000 Blackwell (96 GB)** with end-to-end disk reloa
 
 | Checkpoint | ARC-Challenge (N=200) | MMLU (N=200) | GSM8K (N=64) | HumanEval (N=40) | Live KL (nats) | Min Layer Cos |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `Qwen/Qwen4-35B-A3B` (BF16) | 95.50% | 77.00% | 54.69% | 85.00% (34/40) | — | — |
-| **Selenite-Qwen4-35B-A3B-Facet** | **95.50%** | **75.50%** | **59.38%** | **90.00%** (36/40) | **0.016305** | **0.990605** |
-| `Qwen4-35B-A3B` Abliterated (BF16) | 94.00% | 79.50% | 68.75% | 92.50% (37/40) | — | — |
-| **Selenite-Qwen4-35B-A3B-Abliterated-Facet** | **94.00%** | **77.00%** | **67.19%** | **92.50%** (37/40) | **0.017623** | **0.991056** |
+| `Qwen/Qwen4-35B-A3B` (BF16) | 95.50% | 77.00% | **95.31%** (1024-tok) | 85.00% (34/40) | — | — |
+| **Selenite-Qwen4-35B-A3B-Facet** | **95.50%** | **75.50%** | **59.38%** *(256-tok cap vs 54.69% BF16)* | **90.00%** (36/40) | **0.016305** | **0.990605** |
+| `Qwen4-35B-A3B` Abliterated (BF16) | 94.00% | 79.50% | 68.75% *(256-tok cap)* | 92.50% (37/40) | — | — |
+| **Selenite-Qwen4-35B-A3B-Abliterated-Facet** | **94.00%** | **77.00%** | **98.44%** (1024-tok) | **92.50%** (37/40) | **0.017623** | **0.991056** |
 
 ### Selenite-Qwen3.8-27B-Abliterated: 5-Stage Full-BF16 MPOA, Packed `.glcu` VRAM & Paired Benchmarks
 
@@ -55,9 +55,10 @@ Built via Tsotchke Corporation's 5-stage Full-BF16 MPOA directly on official `Qw
 
 | Checkpoint | ARC-Challenge (N=200) | MMLU (N=200) | GSM8K (N=64) | HumanEval (N=40) | Disk Size | Resident Pack6 VRAM |
 |---|---:|---:|---:|---:|---:|---:|
-| `Qwen/Qwen3.8-27B` (BF16) | 97.00% | 82.50% | 20.31% | 87.50% (35/40) | 54.71 GB | 54.71 GB |
-| **Selenite-Qwen3.8-27B-Abliterated-Clear** (BCTX v2, bit-exact) | **97.00%** | **82.00%** | **15.62%** | **87.50%** (35/40) | **35.84 GB** (`1.53x`) | 54.71 GB |
-| **Selenite-Qwen3.8-27B-Abliterated-Facet** (`.glcu`, BW16 Λ₁₆) | **96.50%** | **81.00%** | — *(clean 1024-tok eval in progress)* | **87.50%** (35/40) | **20.22 GB** (`2.71x`) | **22.23 GB** Pack6 (`q4` head + CPU embed + `f16` scales) / **~17.1 GB** BW16-Huff (`3.21x`, fits 24 GB GPU) |
+| `Qwen/Qwen3.8-27B` (BF16) | 97.00% | 82.50% | **96.88%** (62/64) | 87.50% (35/40) | 54.71 GB | 54.71 GB |
+| **Selenite-Qwen3.8-27B-Facet** (`.glcu`, BW16 Λ₁₆) | **96.50%** | **79.50%** | **100.00%** (64/64) | **95.00%** (38/40) | **20.94 GB** (`2.61x`) | **~17.1 GB** BW16-Huff (`3.21x`, fits 24 GB GPU) |
+| **Selenite-Qwen3.8-27B-Abliterated-Clear** (BCTX v2, bit-exact) | **97.00%** | **82.00%** | **96.88%** (62/64) | **87.50%** (35/40) | **35.84 GB** (`1.53x`) | 54.71 GB |
+| **Selenite-Qwen3.8-27B-Abliterated-Facet** (`.glcu`, BW16 Λ₁₆) | **96.50%** | **81.00%** | **100.00%** (64/64) | **87.50%** (35/40) | **20.22 GB** (`2.71x`) | **22.23 GB** Pack6 (`q4` head + CPU embed + `f16` scales) / **~17.1 GB** BW16-Huff (`3.21x`, fits 24 GB GPU) |
 
 **Low-VRAM Facet Serving Flags (`georefine-runtime` `vllm_facet_bw16_plugin.py`):**
 - `GEOREFINE_FACET_CPU_EMBED=1` — keeps `embed_tokens` in CPU RAM (`-2.54 GB` VRAM on 27B, bit-exact `max_diff = 0.0`)
