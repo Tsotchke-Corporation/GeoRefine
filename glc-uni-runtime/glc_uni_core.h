@@ -286,6 +286,21 @@ GLC_UNI_API int glc_uni_bw16_huff_decode_z_i8(
     uint32_t in_features
 );
 
+/* Fast single-call C17 LMAX=12 canonical Huffman encoder for int8 z_codes[out_features, in_features].
+ * Builds histogram, length-limited (LMAX=12) canonical codes, 4096-entry decode LUT, and packed bitstream.
+ * Call with out_stream=NULL to query required byte capacity in *out_stream_len (also fills out_huff_lut).
+ */
+GLC_UNI_API int glc_uni_bw16_huff_encode_z_i8(
+    const int8_t *z_codes,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint8_t *out_stream,
+    size_t out_stream_cap,
+    size_t *out_stream_len,
+    uint32_t *grp_bit_off,
+    uint16_t *out_huff_lut
+);
+
 GLC_UNI_API int glc_uni_palette4_esc_bf16_dequant_f32(
     const uint8_t *exp_nibbles,
     const uint8_t *sign_mant,

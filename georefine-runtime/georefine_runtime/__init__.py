@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "3.8.1"
+__version__ = "3.8.2"
 
 from georefine_runtime.hf_quantizer import (
     GeoRefineHfQuantizationConfig,

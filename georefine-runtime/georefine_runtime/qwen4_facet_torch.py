@@ -38,6 +38,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    import triton
+    import triton.language as tl
+
+    TRITON_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    TRITON_AVAILABLE = False
+
 from georefine_runtime.vllm_facet_bw16_plugin import (
     GLC_UNI_INDEX_FILENAME,
     RM14_MASKS_U16,
@@ -218,6 +228,15 @@ class MmapQ8PLEEmbeddingTorch(nn.Module):
             sc_base=int(scale_file_offset),
         )
 
+    @property
+    def weight(self) -> torch.Tensor:
+        """0-byte CPU stub so transformers' `.weight.device`/`.weight.dtype` checks work cleanly."""
+        stub = getattr(self, "_weight_stub", None)
+        if stub is None:
+            stub = torch.empty(0, dtype=torch.bfloat16, device="cpu")
+            self._weight_stub = stub
+        return stub
+
     def resident_bytes(self) -> int:
         """GPU VRAM bytes resident on-device (always 0 — backed by host OS mmap)."""
         return 0
@@ -287,31 +306,13 @@ def pack_bw16_pack6_torch(
         raise ValueError(f"BW16-Pack6 requires K divisible by 16, got K={K}")
 
     esc_mask = (z_np < -31) | (z_np > 31)
-    q = (np.where(esc_mask, 0, z_np).astype(np.int32) + 32).reshape(N, K // 16, 16).astype(np.uint32)
-    p0 = (
-        q[..., 0]
-        | (q[..., 1] << 6)
-        | (q[..., 2] << 12)
-        | (q[..., 3] << 18)
-        | (q[..., 4] << 24)
-        | ((q[..., 5] & 3) << 30)
-    ).astype(np.uint32)
-    p1 = (
-        (q[..., 5] >> 2)
-        | (q[..., 6] << 4)
-        | (q[..., 7] << 10)
-        | (q[..., 8] << 16)
-        | (q[..., 9] << 22)
-        | ((q[..., 10] & 15) << 28)
-    ).astype(np.uint32)
-    p2 = (
-        (q[..., 10] >> 4)
-        | (q[..., 11] << 2)
-        | (q[..., 12] << 8)
-        | (q[..., 13] << 14)
-        | (q[..., 14] << 20)
-        | (q[..., 15] << 26)
-    ).astype(np.uint32)
+    # Bit-planar 2-bit Pack6 (exact parity with fn_moe.metal & Selenite-Qwen4-35B-A3B-Facet):
+    # q == 0 is the escape sentinel; q in [1..63] encodes z = q - 32 in [-31..+31].
+    q = np.where(esc_mask, 0, z_np.astype(np.int32) + 32).reshape(N, K // 16, 16).astype(np.uint32)
+    shifts = np.arange(0, 32, 2, dtype=np.uint32)
+    p0 = np.bitwise_or.reduce((q & np.uint32(3)) << shifts, axis=-1).astype(np.uint32)
+    p1 = np.bitwise_or.reduce(((q >> np.uint32(2)) & np.uint32(3)) << shifts, axis=-1).astype(np.uint32)
+    p2 = np.bitwise_or.reduce(((q >> np.uint32(4)) & np.uint32(3)) << shifts, axis=-1).astype(np.uint32)
 
     rows, cols = np.nonzero(esc_mask)
     esc_row_ptr = np.zeros(N + 1, dtype=np.uint32)
@@ -390,25 +391,13 @@ def unpack_bw16_pack6_to_tensor(
     w1 = _as_u32_i64(p1)
     w2 = _as_u32_i64(p2)
 
-    q = torch.empty((N, n_blk16, 16), dtype=torch.int16, device=dev)
-    q[..., 0] = (w0 & 63).to(torch.int16)
-    q[..., 1] = ((w0 >> 6) & 63).to(torch.int16)
-    q[..., 2] = ((w0 >> 12) & 63).to(torch.int16)
-    q[..., 3] = ((w0 >> 18) & 63).to(torch.int16)
-    q[..., 4] = ((w0 >> 24) & 63).to(torch.int16)
-    q[..., 5] = (((w0 >> 30) & 3) | ((w1 & 15) << 2)).to(torch.int16)
-    q[..., 6] = ((w1 >> 4) & 63).to(torch.int16)
-    q[..., 7] = ((w1 >> 10) & 63).to(torch.int16)
-    q[..., 8] = ((w1 >> 16) & 63).to(torch.int16)
-    q[..., 9] = ((w1 >> 22) & 63).to(torch.int16)
-    q[..., 10] = (((w1 >> 28) & 15) | ((w2 & 3) << 4)).to(torch.int16)
-    q[..., 11] = ((w2 >> 2) & 63).to(torch.int16)
-    q[..., 12] = ((w2 >> 8) & 63).to(torch.int16)
-    q[..., 13] = ((w2 >> 14) & 63).to(torch.int16)
-    q[..., 14] = ((w2 >> 20) & 63).to(torch.int16)
-    q[..., 15] = ((w2 >> 26) & 63).to(torch.int16)
-
-    z = (q.reshape(N, K) - 32).to(torch.float32)
+    # Bit-planar 2-bit Pack6 unpack (exact parity with fn_moe.metal & Selenite-Qwen4-35B-A3B-Facet):
+    shifts = torch.arange(0, 32, 2, dtype=torch.int64, device=dev)
+    b0 = (w0.unsqueeze(-1) >> shifts) & 3
+    b1 = (w1.unsqueeze(-1) >> shifts) & 3
+    b2 = (w2.unsqueeze(-1) >> shifts) & 3
+    q = (b0 | (b1 << 2) | (b2 << 4)).reshape(N, K)
+    z = torch.where(q == 0, torch.zeros_like(q), q - 32).to(torch.float32)
 
     # Apply sparse CSR tail escapes (|z| > 31)
     if esc_row_ptr is not None and esc_col is not None and esc_z is not None and esc_z.numel() > 0:
@@ -445,6 +434,164 @@ def unpack_bw16_pack6_to_tensor(
         w = w * float(delta)
 
     return w if out_dtype == torch.float32 else w.to(out_dtype)
+
+
+# ---------------------------------------------------------------------------
+# Fused Triton JIT 2-bit-planar BW16-Pack6 + GSR-64 + CSR Escape GEMV Kernel
+# ---------------------------------------------------------------------------
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _bw16_pack6_moe_gemv_kernel(
+        x_ptr,
+        p0_ptr,
+        p1_ptr,
+        p2_ptr,
+        scale_ptr,
+        rptr_ptr,
+        eoff_ptr,
+        ecol_ptr,
+        ez_ptr,
+        expert_ids_ptr,
+        out_ptr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        TOP_K: tl.constexpr,
+        X_PER_PAIR: tl.constexpr,
+        HAS_ESC: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        n_blk16: tl.constexpr = K // 16
+        n_groups: tl.constexpr = K // 64
+        BLOCK_W: tl.constexpr = BLOCK_G * 4
+
+        pid_n = tl.program_id(0)
+        pid_pair = tl.program_id(1)
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        offs_n_i64 = offs_n.to(tl.int64)
+
+        eid = tl.load(expert_ids_ptr + pid_pair).to(tl.int64)
+        x_row_idx = pid_pair if X_PER_PAIR else (pid_pair // TOP_K)
+        x_row_off = x_row_idx.to(tl.int64) * K
+
+        p_base = eid * (N * n_blk16)
+        sc_base = eid * (N * n_groups)
+        rptr_base = eid * (N + 1)
+
+        sh = (tl.arange(0, 16) * 2).to(tl.uint32)
+        offs_w_rel = tl.arange(0, BLOCK_W).to(tl.int64)
+        offs_g_rel = tl.arange(0, BLOCK_G).to(tl.int64)
+        offs_x_rel = tl.arange(0, BLOCK_W * 16).to(tl.int64)
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        # Coalesced 2D tile loads: BLOCK_W contiguous uint32 words per row (32 B = 1 exact L2 sector for BLOCK_G=2)
+        for g_base in range(0, n_groups, BLOCK_G):
+            offs_g = g_base + offs_g_rel
+            offs_w = g_base * 4 + offs_w_rel
+            p_ptrs = p_base + offs_n_i64[:, None] * n_blk16 + offs_w[None, :]
+            w0 = tl.load(p0_ptr + p_ptrs, mask=mask_n[:, None], other=0).to(tl.uint32)
+            w1 = tl.load(p1_ptr + p_ptrs, mask=mask_n[:, None], other=0).to(tl.uint32)
+            w2 = tl.load(p2_ptr + p_ptrs, mask=mask_n[:, None], other=0).to(tl.uint32)
+
+            gs = tl.load(
+                scale_ptr + sc_base + offs_n_i64[:, None] * n_groups + offs_g[None, :],
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+
+            x_vec = tl.load(x_ptr + x_row_off + g_base * 64 + offs_x_rel).to(tl.float32)
+            x_mat = tl.reshape(x_vec, (BLOCK_W, 16))
+
+            b0 = (w0[:, :, None] >> sh[None, None, :]) & 3
+            b1 = (w1[:, :, None] >> sh[None, None, :]) & 3
+            b2 = (w2[:, :, None] >> sh[None, None, :]) & 3
+            q = b0 | (b1 << 2) | (b2 << 4)
+            z = tl.where(q == 0, 0.0, q.to(tl.float32) - 32.0)
+
+            word_dot = tl.sum(z * x_mat[None, :, :], axis=2)
+            grp_dot = tl.sum(tl.reshape(word_dot, (BLOCK_N, BLOCK_G, 4)), axis=2)
+            acc += tl.sum(grp_dot * gs, axis=1)
+
+        if HAS_ESC:
+            esc_base = tl.load(eoff_ptr + eid).to(tl.int64)
+            r_start = tl.load(rptr_ptr + rptr_base + offs_n_i64, mask=mask_n, other=0).to(tl.uint32).to(tl.int64)
+            r_end = tl.load(rptr_ptr + rptr_base + offs_n_i64 + 1, mask=mask_n, other=0).to(tl.uint32).to(tl.int64)
+            cur = r_start
+            while tl.max((cur < r_end).to(tl.int32), axis=0) > 0:
+                active = mask_n & (cur < r_end)
+                e_pos = esc_base + cur
+                col_raw = tl.load(ecol_ptr + e_pos, mask=active, other=0)
+                col = (col_raw.to(tl.int32) & 0xFFFF).to(tl.int64)
+                ez = tl.load(ez_ptr + e_pos, mask=active, other=0).to(tl.float32)
+                x_val = tl.load(x_ptr + x_row_off + col, mask=active, other=0.0).to(tl.float32)
+                g_idx = col >> 6
+                gs_e = tl.load(scale_ptr + sc_base + offs_n_i64 * n_groups + g_idx, mask=active, other=0.0).to(
+                    tl.float32
+                )
+                acc += tl.where(active, ez * gs_e * x_val, 0.0)
+                cur = tl.where(active, cur + 1, cur)
+
+        tl.store(out_ptr + pid_pair.to(tl.int64) * N + offs_n_i64, acc, mask=mask_n)
+
+
+def triton_bw16_pack6_moe_gemv(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    p0: torch.Tensor,
+    p1: torch.Tensor,
+    p2: torch.Tensor,
+    group_scale: torch.Tensor,
+    esc_row_ptr: torch.Tensor,
+    esc_expert_offset: torch.Tensor,
+    esc_col: torch.Tensor,
+    esc_z: torch.Tensor,
+    *,
+    x_per_pair: bool = False,
+    has_esc: bool = True,
+    block_n: int = 16,
+) -> torch.Tensor:
+    """Launch fused Triton 2-bit-planar BW16-Pack6 + GSR-64 + CSR escape GEMV for all active experts in one grid."""
+    if not TRITON_AVAILABLE:
+        raise RuntimeError("Triton is not installed")
+    x_c = x.contiguous()
+    eids_flat = expert_ids.reshape(-1).contiguous()
+    if expert_ids.ndim == 2:
+        M, top_k = int(expert_ids.shape[0]), int(expert_ids.shape[1])
+    else:
+        M, top_k = int(expert_ids.shape[0]), 1
+    N = int(p0.shape[-2])
+    K = int(p0.shape[-1]) * 16
+    n_groups = K // 64
+    block_g = 2 if (n_groups % 2 == 0) else 1
+    n_pairs = M * top_k
+    out = torch.empty((n_pairs, N), dtype=torch.float32, device=x_c.device)
+    grid = (triton.cdiv(N, block_n), n_pairs)
+    _bw16_pack6_moe_gemv_kernel[grid](
+        x_c,
+        p0,
+        p1,
+        p2,
+        group_scale,
+        esc_row_ptr,
+        esc_expert_offset,
+        esc_col,
+        esc_z,
+        eids_flat,
+        out,
+        N=N,
+        K=K,
+        TOP_K=top_k,
+        X_PER_PAIR=x_per_pair,
+        HAS_ESC=has_esc,
+        BLOCK_N=block_n,
+        BLOCK_G=block_g,
+        num_warps=4,
+    )
+    return out.view(M, top_k, N) if expert_ids.ndim == 2 else out
 
 
 # ---------------------------------------------------------------------------
@@ -549,9 +696,40 @@ class FacetBW16Linear(nn.Module):
         else:
             x_work = x_2d.float()
 
-        # Fast native CUDA BW16-Pack6 kernel when cid is present and libglc_uni_cuda is loaded
+        # Fast fused Triton 2-bit-planar BW16-Pack6 GEMV on CUDA (zero HBM weight materialization)
         cuda_lib = load_glc_uni_cuda_lib() if dev.type == "cuda" else None
         if (
+            TRITON_AVAILABLE
+            and dev.type == "cuda"
+            and self.cid is None
+            and self.group_scale is not None
+            and 0 < B <= 8
+            and (self.in_features % 64 == 0)
+        ):
+            eids = torch.zeros((B,), dtype=torch.int32, device=dev)
+            eoff = torch.zeros((2,), dtype=torch.int64, device=dev)
+            has_esc = self.esc_row_ptr is not None and self.esc_col is not None and self.esc_z is not None
+            rptr = self.esc_row_ptr if has_esc else torch.zeros((self.out_features + 1,), dtype=torch.int32, device=dev)
+            ecol = self.esc_col if has_esc else torch.zeros((1,), dtype=torch.int16, device=dev)
+            ez = self.esc_z if has_esc else torch.zeros((1,), dtype=torch.int8, device=dev)
+            y = triton_bw16_pack6_moe_gemv(
+                x_work,
+                eids,
+                self.p0.unsqueeze(0),
+                self.p1.unsqueeze(0),
+                self.p2.unsqueeze(0),
+                self.group_scale.unsqueeze(0),
+                rptr.unsqueeze(0),
+                eoff,
+                ecol,
+                ez,
+                x_per_pair=True,
+                has_esc=has_esc,
+            )
+            if self.delta != 1.0:
+                y = y * float(self.delta)
+        # Fast native CUDA BW16-Pack6 kernel when cid is present and libglc_uni_cuda is loaded
+        elif (
             self.cid is not None
             and dev.type == "cuda"
             and cuda_lib is not None
@@ -662,7 +840,9 @@ class FacetBW16MoE(nn.Module):
         self.register_buffer("gu_rptr", _norm_i32(gu_packed["esc_row_ptr"]), persistent=True)
         self.register_buffer("gu_ecol", _norm_i16(gu_packed["esc_col"]), persistent=True)
         self.register_buffer("gu_ez", gu_packed["esc_z"].to(device=dev, dtype=torch.int8).contiguous(), persistent=True)
+        self.register_buffer("gu_eoff_t", gu_packed["esc_expert_offset"].to(device=dev, dtype=torch.int64).contiguous(), persistent=False)
         self._gu_eoff: list[int] = gu_packed["esc_expert_offset"].detach().cpu().to(torch.int64).tolist()
+        self._gu_has_esc: bool = bool(self.gu_ez.numel() > 0 and self._gu_eoff[-1] > 0)
 
         self.register_buffer("dn_p0", _norm_i32(dn_packed["p0"]), persistent=True)
         self.register_buffer("dn_p1", _norm_i32(dn_packed["p1"]), persistent=True)
@@ -671,7 +851,13 @@ class FacetBW16MoE(nn.Module):
         self.register_buffer("dn_rptr", _norm_i32(dn_packed["esc_row_ptr"]), persistent=True)
         self.register_buffer("dn_ecol", _norm_i16(dn_packed["esc_col"]), persistent=True)
         self.register_buffer("dn_ez", dn_packed["esc_z"].to(device=dev, dtype=torch.int8).contiguous(), persistent=True)
+        self.register_buffer("dn_eoff_t", dn_packed["esc_expert_offset"].to(device=dev, dtype=torch.int64).contiguous(), persistent=False)
         self._dn_eoff: list[int] = dn_packed["esc_expert_offset"].detach().cpu().to(torch.int64).tolist()
+        self._dn_has_esc: bool = bool(self.dn_ez.numel() > 0 and self._dn_eoff[-1] > 0)
+        if self._gu_fwht or self._dn_fwht:
+            self.register_buffer("_h64_mat", hadamard_64_sylvester(str(dev), torch.float32).contiguous(), persistent=False)
+        else:
+            self.register_buffer("_h64_mat", None, persistent=False)
 
     def resident_bytes(self) -> int:
         total = 0
@@ -718,30 +904,81 @@ class FacetBW16MoE(nn.Module):
         x_2d = x.reshape(-1, orig_shape[-1])
         M = int(x_2d.shape[0])
 
-        gates = F.softmax(self.gate(x_2d).float(), dim=-1)
-        topk_scores, topk_inds = torch.topk(gates, k=self.top_k, dim=-1)
-        topk_scores = topk_scores / topk_scores.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+        gate_out = self.gate(x_2d)
+        if isinstance(gate_out, tuple) and len(gate_out) == 3:
+            # transformers >=5.x Qwen4MoeTextTopKRouter returns (router_logits, routing_weights, selected_experts)
+            _, topk_scores, topk_inds = gate_out
+            topk_scores = topk_scores.float()
+        else:
+            logits = gate_out[0] if isinstance(gate_out, tuple) else gate_out
+            gates = F.softmax(logits.float(), dim=-1)
+            topk_scores, topk_inds = torch.topk(gates, k=self.top_k, dim=-1)
+            topk_scores = topk_scores / topk_scores.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
         half_n = self._gu_N // 2
-        y = torch.zeros((M, orig_shape[-1]), dtype=torch.float32, device=x_2d.device)
+        dev = x_2d.device
 
-        # Group tokens by active expert so each active expert is unpacked at most ONCE per forward
-        inds_cpu = topk_inds.detach().cpu().tolist()
-        expert_assignments: dict[int, list[tuple[int, int]]] = {}
-        for t in range(M):
-            for slot_j in range(self.top_k):
-                eid = int(inds_cpu[t][slot_j])
-                expert_assignments.setdefault(eid, []).append((t, slot_j))
+        # Fused Triton JIT batched MoE path on CUDA (CUDA-Graph safe: zero CPU sync, zero HBM weight materialization)
+        if (
+            TRITON_AVAILABLE
+            and dev.type == "cuda"
+            and 0 < M <= 8
+            and (self._gu_K % 64 == 0)
+            and (self._dn_K % 64 == 0)
+        ):
+            h_mat = self._h64_mat
+            x_gu_in = apply_block64_mat(x_2d.float(), h_mat) if (self._gu_fwht and h_mat is not None) else x_2d.float()
+            gu_out = triton_bw16_pack6_moe_gemv(
+                x_gu_in,
+                topk_inds,
+                self.gu_p0,
+                self.gu_p1,
+                self.gu_p2,
+                self.gu_scale,
+                self.gu_rptr,
+                self.gu_eoff_t,
+                self.gu_ecol,
+                self.gu_ez,
+                x_per_pair=False,
+                has_esc=self._gu_has_esc,
+            )
+            h = (F.silu(gu_out[..., :half_n]) * gu_out[..., half_n:]).reshape(M * self.top_k, half_n)
+            h_dn_in = apply_block64_mat(h, h_mat) if (self._dn_fwht and h_mat is not None) else h
+            dn_out = triton_bw16_pack6_moe_gemv(
+                h_dn_in,
+                topk_inds,
+                self.dn_p0,
+                self.dn_p1,
+                self.dn_p2,
+                self.dn_scale,
+                self.dn_rptr,
+                self.dn_eoff_t,
+                self.dn_ecol,
+                self.dn_ez,
+                x_per_pair=True,
+                has_esc=self._dn_has_esc,
+            )
+            y = (dn_out * topk_scores.unsqueeze(-1)).sum(dim=1)
+        else:
+            y = torch.zeros((M, orig_shape[-1]), dtype=torch.float32, device=dev)
 
-        for eid, pairs in expert_assignments.items():
-            tok_idx = torch.tensor([p[0] for p in pairs], dtype=torch.long, device=x_2d.device)
-            slot_idx = torch.tensor([p[1] for p in pairs], dtype=torch.long, device=x_2d.device)
-            x_sel = x_2d.index_select(0, tok_idx)
-            gu_out = self._run_expert_proj(x_sel, True, eid)
-            h = F.silu(gu_out[:, :half_n]) * gu_out[:, half_n:]
-            dn_out = self._run_expert_proj(h, False, eid)
-            weights = topk_scores[tok_idx, slot_idx].unsqueeze(-1)
-            y.index_add_(0, tok_idx, dn_out * weights)
+            # Group tokens by active expert so each active expert is unpacked at most ONCE per forward
+            inds_cpu = topk_inds.detach().cpu().tolist()
+            expert_assignments: dict[int, list[tuple[int, int]]] = {}
+            for t in range(M):
+                for slot_j in range(self.top_k):
+                    eid = int(inds_cpu[t][slot_j])
+                    expert_assignments.setdefault(eid, []).append((t, slot_j))
+
+            for eid, pairs in expert_assignments.items():
+                tok_idx = torch.tensor([p[0] for p in pairs], dtype=torch.long, device=dev)
+                slot_idx = torch.tensor([p[1] for p in pairs], dtype=torch.long, device=dev)
+                x_sel = x_2d.index_select(0, tok_idx)
+                gu_out = self._run_expert_proj(x_sel, True, eid)
+                h = F.silu(gu_out[:, :half_n]) * gu_out[:, half_n:]
+                dn_out = self._run_expert_proj(h, False, eid)
+                weights = topk_scores[tok_idx, slot_idx].unsqueeze(-1)
+                y.index_add_(0, tok_idx, dn_out * weights)
 
         if self.shared_expert is not None:
             shared_y = self.shared_expert(x_2d).float()
@@ -976,14 +1213,32 @@ def load_facet_safetensors_weights_into_model(
                     if cn in named_params:
                         p_target = named_params[cn]
                         with torch.no_grad():
-                            # Preserve exact native int64/float32 dtypes (e.g. PLE offsets/multipliers, RoPE)
-                            p_target.data.copy_(t.to(device=p_target.device, dtype=p_target.dtype))
+                            if p_target.is_meta:
+                                # Preserve exact native checkpoint dtype (BF16/FP32/INT64) on target_dev
+                                parent_n, _, leaf_n = cn.rpartition(".")
+                                parent_m = named_mods[parent_n] if parent_n else model
+                                new_p = nn.Parameter(
+                                    t.to(device=target_dev, dtype=t.dtype),
+                                    requires_grad=p_target.requires_grad,
+                                )
+                                setattr(parent_m, leaf_n, new_p)
+                                named_params[cn] = new_p
+                            else:
+                                # Preserve exact native int64/float32 dtypes (e.g. PLE offsets/multipliers, RoPE)
+                                p_target.data.copy_(t.to(device=p_target.device, dtype=p_target.dtype))
                         bound = True
                         break
                     if cn in named_bufs:
                         b_target = named_bufs[cn]
                         with torch.no_grad():
-                            b_target.data.copy_(t.to(device=b_target.device, dtype=b_target.dtype))
+                            if b_target.is_meta:
+                                parent_n, _, leaf_n = cn.rpartition(".")
+                                parent_m = named_mods[parent_n] if parent_n else model
+                                new_b = t.to(device=target_dev, dtype=t.dtype)
+                                parent_m.register_buffer(leaf_n, new_b, persistent=(leaf_n not in getattr(parent_m, "_non_persistent_buffers_set", set())))
+                                named_bufs[cn] = new_b
+                            else:
+                                b_target.data.copy_(t.to(device=b_target.device, dtype=b_target.dtype))
                         bound = True
                         break
                 if not bound:
@@ -1117,7 +1372,8 @@ def load_facet_model(
                 "(`pip install georefine-runtime[transformers]`)"
             ) from exc
         cfg = AutoConfig.from_pretrained(str(p), trust_remote_code=trust_remote_code)
-        with torch.device(target_dev):
+        # Instantiate skeleton on meta device (0.00 GiB VRAM / 0.00 GiB CPU RAM!)
+        with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=trust_remote_code)
         model.eval()
 
@@ -1129,14 +1385,36 @@ def load_facet_model(
             verify_manifest=verify_manifest,
             verify_tensor_sha256=verify_tensor_sha256,
         )
-        return model, receipt
+    else:
+        receipt = load_facet_safetensors_weights_into_model(model, p, device=target_dev)
 
-    receipt = load_facet_safetensors_weights_into_model(model, p, device=target_dev)
+    # Materialize any remaining non-persistent meta buffers (e.g. rotary_emb.inv_freq) and tied weights
+    for _mod in model.modules():
+        if hasattr(_mod, "rope_init_fn") and hasattr(_mod, "inv_freq") and getattr(_mod, "inv_freq").is_meta:
+            inv_freq, attn_scale = _mod.rope_init_fn(_mod.config, device=target_dev)
+            _mod.register_buffer("inv_freq", inv_freq, persistent=False)
+            if hasattr(_mod, "original_inv_freq"):
+                _mod.original_inv_freq = inv_freq
+            if hasattr(_mod, "attention_scaling"):
+                _mod.attention_scaling = attn_scale
+        for _bn, _bt in list(_mod.named_buffers(recurse=False)):
+            if _bt is not None and _bt.is_meta:
+                _mod.register_buffer(
+                    _bn,
+                    torch.zeros(_bt.shape, dtype=_bt.dtype, device=target_dev),
+                    persistent=(_bn not in getattr(_mod, "_non_persistent_buffers_set", set())),
+                )
+    if hasattr(model, "tie_weights"):
+        try:
+            model.tie_weights()
+        except Exception:
+            pass
     return model, receipt
 
 
 __all__ = [
     "BW16_PACK6_SUFFIXES",
+    "TRITON_AVAILABLE",
     "FacetBW16Linear",
     "FacetBW16MoE",
     "MmapQ8PLEEmbeddingTorch",
@@ -1144,5 +1422,6 @@ __all__ = [
     "load_facet_model",
     "load_facet_safetensors_weights_into_model",
     "pack_bw16_pack6_torch",
+    "triton_bw16_pack6_moe_gemv",
     "unpack_bw16_pack6_to_tensor",
 ]

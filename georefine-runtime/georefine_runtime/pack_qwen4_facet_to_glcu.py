@@ -80,25 +80,13 @@ def unpack_pack6_to_exact_z_codes_np(
     N, n_blk16 = int(w0.shape[0]), int(w0.shape[1])
     K = n_blk16 * 16
 
-    q = np.empty((N, n_blk16, 16), dtype=np.int16)
-    q[..., 0] = (w0 & 63).astype(np.int16)
-    q[..., 1] = ((w0 >> 6) & 63).astype(np.int16)
-    q[..., 2] = ((w0 >> 12) & 63).astype(np.int16)
-    q[..., 3] = ((w0 >> 18) & 63).astype(np.int16)
-    q[..., 4] = ((w0 >> 24) & 63).astype(np.int16)
-    q[..., 5] = (((w0 >> 30) & 3) | ((w1 & 15) << 2)).astype(np.int16)
-    q[..., 6] = ((w1 >> 4) & 63).astype(np.int16)
-    q[..., 7] = ((w1 >> 10) & 63).astype(np.int16)
-    q[..., 8] = ((w1 >> 16) & 63).astype(np.int16)
-    q[..., 9] = ((w1 >> 22) & 63).astype(np.int16)
-    q[..., 10] = (((w1 >> 28) & 15) | ((w2 & 3) << 4)).astype(np.int16)
-    q[..., 11] = ((w2 >> 2) & 63).astype(np.int16)
-    q[..., 12] = ((w2 >> 8) & 63).astype(np.int16)
-    q[..., 13] = ((w2 >> 14) & 63).astype(np.int16)
-    q[..., 14] = ((w2 >> 20) & 63).astype(np.int16)
-    q[..., 15] = ((w2 >> 26) & 63).astype(np.int16)
-
-    z = (q.reshape(N, K) - 32).astype(np.int8)
+    # Bit-planar 2-bit Pack6 unpack (exact parity with fn_moe.metal & Selenite-Qwen4-35B-A3B-Facet):
+    shifts = np.arange(0, 32, 2, dtype=np.uint32)
+    b0 = (w0[..., None] >> shifts) & np.uint32(3)
+    b1 = (w1[..., None] >> shifts) & np.uint32(3)
+    b2 = (w2[..., None] >> shifts) & np.uint32(3)
+    q = (b0 | (b1 << np.uint32(2)) | (b2 << np.uint32(4))).reshape(N, K).astype(np.int16)
+    z = np.where(q == 0, 0, q - 32).astype(np.int8)
     if esc_row_ptr is not None and esc_col is not None and esc_z is not None:
         rptr = np.ascontiguousarray(esc_row_ptr).view(np.uint32)
         total_esc = int(rptr[-1])
@@ -142,6 +130,50 @@ def decode_bw16_huff_z_codes_py(
                 out[r, col + j] = np.int8(z_u8 - 256 if z_u8 >= 128 else z_u8)
                 bpos += entry >> 8
     return out
+
+
+def encode_bw16_huff_z_codes(
+    z_2d: np.ndarray,
+    *,
+    core_lib: ctypes.CDLL | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast C17 (`glc_uni_bw16_huff_encode_z_i8`) LMAX=12 Huffman encoder with exact Python fallback."""
+    zc = np.ascontiguousarray(z_2d, dtype=np.int8)
+    out_f, in_f = int(zc.shape[0]), int(zc.shape[1])
+    lib = core_lib if core_lib is not None else load_glc_uni_core_lib()
+    if lib is not None and hasattr(lib, "glc_uni_bw16_huff_encode_z_i8"):
+        grp_bit_off = np.empty((out_f, in_f // 64), dtype=np.uint32)
+        huff_lut = np.empty(4096, dtype=np.uint16)
+        needed = ctypes.c_size_t(0)
+        rc = lib.glc_uni_bw16_huff_encode_z_i8(
+            zc.ctypes.data,
+            out_f,
+            in_f,
+            None,
+            0,
+            ctypes.byref(needed),
+            grp_bit_off.ctypes.data,
+            huff_lut.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"glc_uni_bw16_huff_encode_z_i8 size query failed with rc={rc}")
+        cap = int(needed.value) + 4
+        stream_u8 = np.zeros(cap, dtype=np.uint8)
+        written = ctypes.c_size_t(0)
+        rc = lib.glc_uni_bw16_huff_encode_z_i8(
+            zc.ctypes.data,
+            out_f,
+            in_f,
+            stream_u8.ctypes.data,
+            cap,
+            ctypes.byref(written),
+            grp_bit_off.ctypes.data,
+            huff_lut.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"glc_uni_bw16_huff_encode_z_i8 failed with rc={rc}")
+        return np.ascontiguousarray(stream_u8[: int(written.value) + 4]), grp_bit_off, huff_lut
+    return pack_bw16_huff_gsr64(zc, core_lib=lib)
 
 
 def decode_bw16_huff_z_codes(
@@ -254,7 +286,7 @@ def _encode_bw16_pack6_group_frame(
     sections: list[dict[str, Any]] = []
 
     if z_coder == "bw16_huff":
-        hs, go, hl = pack_bw16_huff_gsr64(z_2d)
+        hs, go, hl = encode_bw16_huff_z_codes(z_2d)
         hs_b = hs.tobytes()
         go_b = zlib.compress(go.tobytes(), level=3)
         hl_b = hl.tobytes()
@@ -500,11 +532,15 @@ def pack_qwen4_facet_to_glcu(
     ddir = Path(dst_dir)
     ddir.mkdir(parents=True, exist_ok=True)
 
-    # Copy config / tokenizer metadata files if present
+    # Copy config, tokenizer, and custom remote-code metadata files if present
     for fname in _PASSTHROUGH_META_FILES:
         src_f = sdir / fname
         if src_f.is_file():
             shutil.copy2(src_f, ddir / fname)
+    for pat in ("*.py", "*.tiktoken", "*.model", "*.jinja"):
+        for src_f in sorted(sdir.glob(pat)):
+            if src_f.is_file() and not (ddir / src_f.name).exists():
+                shutil.copy2(src_f, ddir / src_f.name)
 
     # Discover all safetensors shards
     idx_path = sdir / "model.safetensors.index.json"
@@ -708,6 +744,7 @@ __all__ = [
     "PAGE_SIZE",
     "decode_bw16_huff_z_codes",
     "decode_bw16_huff_z_codes_py",
+    "encode_bw16_huff_z_codes",
     "estimate_qwen4_35b_glcu_disk_bytes",
     "pack_qwen4_facet_to_glcu",
     "unpack_pack6_to_exact_z_codes_np",

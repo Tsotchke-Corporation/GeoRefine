@@ -1095,6 +1095,208 @@ int glc_uni_bw16_huff_decode_z_i8(
     return GLC_UNI_OK;
 }
 
+typedef struct {
+    uint64_t freq;
+    int left;
+    int right;
+    int sym;
+} bw16_huff_node_t;
+
+static void bw16_huff_walk_depths(
+    const bw16_huff_node_t *nodes,
+    int idx,
+    int depth,
+    uint8_t *lens
+) {
+    if (nodes[idx].sym >= 0) {
+        lens[nodes[idx].sym] = (uint8_t)(depth > 0 ? depth : 1);
+        return;
+    }
+    if (nodes[idx].left >= 0) {
+        bw16_huff_walk_depths(nodes, nodes[idx].left, depth + 1, lens);
+    }
+    if (nodes[idx].right >= 0) {
+        bw16_huff_walk_depths(nodes, nodes[idx].right, depth + 1, lens);
+    }
+}
+
+int glc_uni_bw16_huff_encode_z_i8(
+    const int8_t *z_codes,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint8_t *out_stream,
+    size_t out_stream_cap,
+    size_t *out_stream_len,
+    uint32_t *grp_bit_off,
+    uint16_t *out_huff_lut
+) {
+    if (!z_codes || !out_stream_len || !grp_bit_off || !out_huff_lut) {
+        return GLC_UNI_ERR_INVALID_ARG;
+    }
+    if (out_features == 0u || in_features == 0u || (in_features & 63u) != 0u) {
+        return GLC_UNI_ERR_INVALID_ARG;
+    }
+
+    const uint8_t *u8 = (const uint8_t *)z_codes;
+    const size_t total = (size_t)out_features * (size_t)in_features;
+    uint64_t counts[256];
+    memset(counts, 0, sizeof(counts));
+    for (size_t i = 0u; i < total; ++i) {
+        counts[u8[i]]++;
+    }
+
+    int present[256];
+    int n_present = 0;
+    for (int s = 0; s < 256; ++s) {
+        if (counts[s] > 0u) {
+            present[n_present++] = s;
+        }
+    }
+
+    uint8_t lens[256];
+    memset(lens, 0, sizeof(lens));
+    if (n_present == 0) {
+        present[0] = 0;
+        n_present = 1;
+        lens[0] = 1u;
+    } else if (n_present == 1) {
+        lens[present[0]] = 1u;
+    } else {
+        /* Build standard Huffman tree (at most 511 nodes for 256 symbols) */
+        bw16_huff_node_t nodes[512];
+        int active[256];
+        int n_nodes = 0;
+        int n_active = 0;
+        for (int i = 0; i < n_present; ++i) {
+            int s = present[i];
+            nodes[n_nodes].freq = counts[s];
+            nodes[n_nodes].left = -1;
+            nodes[n_nodes].right = -1;
+            nodes[n_nodes].sym = s;
+            active[n_active++] = n_nodes++;
+        }
+        while (n_active > 1) {
+            int m1 = 0;
+            for (int i = 1; i < n_active; ++i) {
+                if (nodes[active[i]].freq < nodes[active[m1]].freq) {
+                    m1 = i;
+                }
+            }
+            int idx1 = active[m1];
+            active[m1] = active[--n_active];
+
+            int m2 = 0;
+            for (int i = 1; i < n_active; ++i) {
+                if (nodes[active[i]].freq < nodes[active[m2]].freq) {
+                    m2 = i;
+                }
+            }
+            int idx2 = active[m2];
+            active[m2] = active[--n_active];
+
+            nodes[n_nodes].freq = nodes[idx1].freq + nodes[idx2].freq;
+            nodes[n_nodes].left = idx1;
+            nodes[n_nodes].right = idx2;
+            nodes[n_nodes].sym = -1;
+            active[n_active++] = n_nodes++;
+        }
+        bw16_huff_walk_depths(nodes, active[0], 0, lens);
+
+        /* Enforce LMAX = 12 via Kraft budget repair */
+        const uint32_t LMAX = 12u;
+        const uint32_t budget = 1u << LMAX;
+        uint32_t kraft = 0u;
+        for (int i = 0; i < n_present; ++i) {
+            int s = present[i];
+            if (lens[s] > LMAX) {
+                lens[s] = (uint8_t)LMAX;
+            }
+            kraft += (1u << (LMAX - lens[s]));
+        }
+
+        /* Sort present symbols ascending by frequency */
+        for (int i = 1; i < n_present; ++i) {
+            int key = present[i];
+            int j = i - 1;
+            while (j >= 0 && counts[present[j]] > counts[key]) {
+                present[j + 1] = present[j];
+                j--;
+            }
+            present[j + 1] = key;
+        }
+
+        while (kraft > budget) {
+            int progressed = 0;
+            for (int i = 0; i < n_present; ++i) {
+                int s = present[i];
+                if (lens[s] < LMAX) {
+                    uint32_t old_w = 1u << (LMAX - lens[s]);
+                    lens[s]++;
+                    uint32_t new_w = 1u << (LMAX - lens[s]);
+                    kraft -= (old_w - new_w);
+                    progressed = 1;
+                    if (kraft <= budget) break;
+                }
+            }
+            if (!progressed) {
+                return GLC_UNI_ERR_CORRUPT_STREAM;
+            }
+        }
+        while (kraft < budget) {
+            int progressed = 0;
+            for (int i = n_present - 1; i >= 0; --i) {
+                int s = present[i];
+                if (lens[s] > 1u) {
+                    uint32_t add = 1u << (LMAX - lens[s]);
+                    if (kraft + add <= budget) {
+                        lens[s]--;
+                        kraft += add;
+                        progressed = 1;
+                    }
+                }
+            }
+            if (!progressed) break;
+        }
+    }
+
+    /* Assign canonical codes ordered by (length, symbol) and populate 4096-entry LUT */
+    uint16_t code_u16[256];
+    memset(code_u16, 0, sizeof(code_u16));
+    memset(out_huff_lut, 0, 4096u * sizeof(uint16_t));
+
+    uint32_t code_val = 0u;
+    uint32_t prev_len = 0u;
+    for (uint32_t clen = 1u; clen <= 12u; ++clen) {
+        for (int s = 0; s < 256; ++s) {
+            if (lens[s] == clen) {
+                code_val <<= (clen - prev_len);
+                code_u16[s] = (uint16_t)code_val;
+                uint32_t shift = 12u - clen;
+                uint32_t lo = code_val << shift;
+                uint32_t hi = lo + (1u << shift);
+                uint16_t lut_val = (uint16_t)((clen << 8) | (uint32_t)(s & 0xFF));
+                for (uint32_t k = lo; k < hi; ++k) {
+                    out_huff_lut[k] = lut_val;
+                }
+                code_val++;
+                prev_len = clen;
+            }
+        }
+    }
+
+    return glc_uni_bw16_huff_pack_bits(
+        u8,
+        code_u16,
+        lens,
+        out_features,
+        in_features,
+        out_stream,
+        out_stream_cap,
+        out_stream_len,
+        grp_bit_off
+    );
+}
+
 static void bf16_write_u64_le(uint8_t *p, uint64_t v) {
     for (int i = 0; i < 8; ++i) {
         p[i] = (uint8_t)((v >> (8 * i)) & 0xFFu);

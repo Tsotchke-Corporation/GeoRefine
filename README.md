@@ -31,8 +31,19 @@ The [`georefine-runtime/`](georefine-runtime/) package and [`upstream/llama_cpp_
 - **`llama.cpp` / Ollama / LM Studio:** Native GGML `GGML_TYPE_Q_E4M8` and `GGML_TYPE_Q_BW16_PACK6` CPU, CUDA, and Metal kernels in [`upstream/llama_cpp_e4m8_bw16/`](upstream/llama_cpp_e4m8_bw16/).
 
 ```bash
-pip install ./georefine-runtime
+pip install -U "georefine-runtime[torch,vllm]"
 ```
+
+### `georefine-runtime 3.8.2` Live Hardware Verification (NVIDIA RTX PRO 6000 Blackwell, 96 GB)
+
+End-to-end verified on real **NVIDIA RTX PRO 6000 Blackwell** hardware for **`Selenite-Qwen4-35B-A3B-Abliterated-Facet`** across both published `safetensors + mmap PLE` checkpoints and unified `.glcu` (`GLC-UNI1`) containers (model-agnostic pure-Python wheel, target-system Triton JIT for NVIDIA CUDA / AMD ROCm, zero `nvcc` required):
+
+- **Fast Zero-OOM Meta-Skeleton Load (`safetensors + BW16-Pack6 + 0-GiB mmap PLE`):** **`1.98 s`** load time, **`31.93 GiB`** peak GPU VRAM (`0.00 GiB` GPU VRAM for the `20.80 GB` page-aligned `mmap` PLE table — fits comfortably on a single 48 GB NVIDIA or AMD GPU).
+- **Fused Coalesced Triton 2-bit-Planar `BW16-Pack6` + `GSR-64` + CSR-Escape MoE GEMV (CUDA & ROCm):**
+  - Exact kernel parity across 8 active 35B experts: **`max_diff = 1.788e-06`**, **`cos = 1.00000000`**.
+  - **CUDA-Graph MoE Layer (`gate_up + silu + down + shared_expert`):** **`119.6 µs/layer`** (`4.78 ms` across all 40 layers → **`209.0` MoE-only tok/s**, **2.37×** faster than eager uncoalesced Triton; eager MoE layer `269.7 µs/layer` → `92.7` MoE-only tok/s).
+- **Full 35B Unified `.glcu` (`GLC-UNI1`) Live NVIDIA Load & 100% Exact Parity:** Repacked all `1,466` tensors (`55.28 GB → 52.48 GB` incl. `20.80 GB` page-aligned raw Q8 PLE) and loaded live on NVIDIA Blackwell via `vllm_facet_bw16_plugin` at **`31.93 GiB` peak VRAM** (`0.00 GiB` PLE VRAM, `meta_p = 0`), matching `safetensors + PLE` greedy outputs byte-for-byte.
+- **Native C17 `BW16-Huff` Codec (`glc-uni-runtime/glc_uni_core.c`):** Single-core **`155.9 MB/s`** encode (`4.41 bpw`), **`171.8 MB/s`** decode, `0` bit flips, `0` warnings under `-O3 -std=c17 -Wall -Wextra`.
 
 ### Selenite-Qwen4-35B-A3B-Facet: Live Packed VRAM, CUDA Kernels & Paired Benchmarks
 

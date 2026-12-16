@@ -409,6 +409,19 @@ def load_glc_uni_core_lib(explicit_path: str | None = None) -> ctypes.CDLL | Non
         ]
         lib.glc_uni_bw16_huff_decode_z_i8.restype = ctypes.c_int
 
+    if hasattr(lib, "glc_uni_bw16_huff_encode_z_i8"):
+        lib.glc_uni_bw16_huff_encode_z_i8.argtypes = [
+            ctypes.c_void_p,  # z_codes (int8*)
+            ctypes.c_uint32,  # out_features
+            ctypes.c_uint32,  # in_features
+            ctypes.c_void_p,  # out_stream (uint8*, nullable for size query)
+            ctypes.c_size_t,  # out_stream_cap
+            ctypes.POINTER(ctypes.c_size_t),  # out_stream_len
+            ctypes.c_void_p,  # grp_bit_off (uint32*)
+            ctypes.c_void_p,  # out_huff_lut (uint16[4096])
+        ]
+        lib.glc_uni_bw16_huff_encode_z_i8.restype = ctypes.c_int
+
     if hasattr(lib, "glc_uni_rans16_encode"):
         lib.glc_uni_rans16_encode.argtypes = [
             ctypes.c_void_p,  # in_syms
@@ -2858,17 +2871,45 @@ def load_facet_glcu_weights_into_vllm_model(
             named_params = dict(model.named_parameters())
             named_bufs = dict(model.named_buffers())
             for tn, t in _iter_torch_weights():
-                cand_names = (tn, _normalize_vllm_prefix(tn))
+                _cands = [tn, _normalize_vllm_prefix(tn)]
+                if tn.startswith("model.language_model."):
+                    _cands.append("model." + tn[len("model.language_model."):])
+                elif tn.startswith("language_model.model."):
+                    _cands.append("model." + tn[len("language_model.model."):])
+                cand_names = tuple(dict.fromkeys(_cands))
                 bound = False
                 for cn in cand_names:
                     if cn in named_params:
+                        p_target = named_params[cn]
                         with torch.no_grad():
-                            named_params[cn].data.copy_(t.to(device=named_params[cn].device, dtype=named_params[cn].dtype))
+                            if p_target.is_meta:
+                                parent_n, _, leaf_n = cn.rpartition(".")
+                                parent_m = named_mods[parent_n] if parent_n else model
+                                new_p = nn.Parameter(
+                                    t.to(device=target_dev, dtype=t.dtype),
+                                    requires_grad=p_target.requires_grad,
+                                )
+                                setattr(parent_m, leaf_n, new_p)
+                                named_params[cn] = new_p
+                            else:
+                                p_target.data.copy_(t.to(device=p_target.device, dtype=p_target.dtype))
                         bound = True
                         break
                     if cn in named_bufs:
+                        b_target = named_bufs[cn]
                         with torch.no_grad():
-                            named_bufs[cn].data.copy_(t.to(device=named_bufs[cn].device, dtype=named_bufs[cn].dtype))
+                            if b_target.is_meta:
+                                parent_n, _, leaf_n = cn.rpartition(".")
+                                parent_m = named_mods[parent_n] if parent_n else model
+                                new_b = t.to(device=target_dev, dtype=t.dtype)
+                                parent_m.register_buffer(
+                                    leaf_n,
+                                    new_b,
+                                    persistent=(leaf_n not in getattr(parent_m, "_non_persistent_buffers_set", set())),
+                                )
+                                named_bufs[cn] = new_b
+                            else:
+                                b_target.data.copy_(t.to(device=b_target.device, dtype=b_target.dtype))
                         bound = True
                         break
                 if not bound:

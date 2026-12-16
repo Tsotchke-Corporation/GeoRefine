@@ -31,6 +31,7 @@ from georefine_runtime.pack_qwen4_facet_to_glcu import (  # noqa: E402
     PAGE_SIZE,
     decode_bw16_huff_z_codes,
     decode_bw16_huff_z_codes_py,
+    encode_bw16_huff_z_codes,
 )
 from georefine_runtime.vllm_facet_bw16_plugin import (  # noqa: E402
     GLCUniArchiveReader,
@@ -348,16 +349,26 @@ def test_shard_tamper_fails_closed_and_c17_huff_decode_parity(tmp_path: Path) ->
     with pytest.raises(ValueError, match="shard SHA-256 mismatch"):
         reader.verify_shards_sha256()
 
-    # If compiled C17 libglc_uni_core is present, verify bit-exact C17 vs Python decode parity
+    # If compiled C17 libglc_uni_core is present, verify bit-exact C17 encode -> C17 decode round-trip
     c17_cand = PKG_ROOT.parent / "glc-uni-runtime" / ".build_verify" / "libglc_uni_core.dylib"
     if c17_cand.is_file():
         lib = load_glc_uni_core_lib(str(c17_cand))
         assert lib is not None and hasattr(lib, "glc_uni_bw16_huff_decode_z_i8")
+        assert hasattr(lib, "glc_uni_bw16_huff_encode_z_i8")
         rng = np.random.default_rng(77)
-        z = rng.integers(-40, 41, size=(64, 128), dtype=np.int8)
-        hs, go, hl = pack_bw16_huff_gsr64(z, core_lib=lib)
-        z_c17 = decode_bw16_huff_z_codes(hs, go, hl, 64, 128, core_lib=lib)
-        z_py = decode_bw16_huff_z_codes_py(hs, go, hl, 64, 128)
+        # Test realistic Gaussian-like distribution with tail escapes
+        z = np.clip(np.round(rng.normal(0.0, 5.0, size=(128, 256))), -120, 120).astype(np.int8)
+        z[0, 0] = 95
+        z[1, 7] = -103
+        hs_c, go_c, hl_c = encode_bw16_huff_z_codes(z, core_lib=lib)
+        z_c17 = decode_bw16_huff_z_codes(hs_c, go_c, hl_c, 128, 256, core_lib=lib)
+        z_py = decode_bw16_huff_z_codes_py(hs_c, go_c, hl_c, 128, 256)
         np.testing.assert_array_equal(z_c17, z)
         np.testing.assert_array_equal(z_c17, z_py)
+
+        # Single-symbol constant edge case
+        z_const = np.full((16, 64), 3, dtype=np.int8)
+        hs_k, go_k, hl_k = encode_bw16_huff_z_codes(z_const, core_lib=lib)
+        z_k = decode_bw16_huff_z_codes(hs_k, go_k, hl_k, 16, 64, core_lib=lib)
+        np.testing.assert_array_equal(z_k, z_const)
 
