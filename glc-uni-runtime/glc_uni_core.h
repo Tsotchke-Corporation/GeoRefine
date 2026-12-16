@@ -275,6 +275,17 @@ GLC_UNI_API int glc_uni_bw16_huff_dequant_f32(
     uint32_t in_features
 );
 
+/* Fast bit-exact LMAX=12 canonical Huffman decode to int8 z_codes[out_features, in_features]. */
+GLC_UNI_API int glc_uni_bw16_huff_decode_z_i8(
+    const uint8_t *huff_stream,
+    size_t huff_stream_len,
+    const uint32_t *grp_bit_off,
+    const uint16_t *huff_lut,
+    int8_t *out_z,
+    uint32_t out_features,
+    uint32_t in_features
+);
+
 GLC_UNI_API int glc_uni_palette4_esc_bf16_dequant_f32(
     const uint8_t *exp_nibbles,
     const uint8_t *sign_mant,

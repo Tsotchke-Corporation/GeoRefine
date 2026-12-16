@@ -1057,6 +1057,44 @@ GLC_UNI_API int glc_uni_bw16_huff_embed_row_f32(
     return GLC_UNI_OK;
 }
 
+int glc_uni_bw16_huff_decode_z_i8(
+    const uint8_t *huff_stream,
+    size_t huff_stream_len,
+    const uint32_t *grp_bit_off,
+    const uint16_t *huff_lut,
+    int8_t *out_z,
+    uint32_t out_features,
+    uint32_t in_features
+) {
+    if (!huff_stream || !grp_bit_off || !huff_lut || !out_z) {
+        return GLC_UNI_ERR_INVALID_ARG;
+    }
+    if (out_features == 0u || in_features == 0u || (in_features & 63u) != 0u) {
+        return GLC_UNI_ERR_INVALID_ARG;
+    }
+    const uint32_t n_groups = in_features >> 6;
+    for (uint32_t row = 0u; row < out_features; ++row) {
+        const uint32_t *go_row = grp_bit_off + (size_t)row * n_groups;
+        int8_t *z_row = out_z + (size_t)row * in_features;
+        for (uint32_t g = 0u; g < n_groups; ++g) {
+            uint32_t bpos = go_row[g];
+            int8_t *zg = z_row + (size_t)g * 64u;
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                size_t byte_pos = (size_t)(bpos >> 3);
+                uint32_t bit_off = bpos & 7u;
+                uint32_t b0 = (byte_pos < huff_stream_len) ? (uint32_t)huff_stream[byte_pos] : 0u;
+                uint32_t b1 = (byte_pos + 1u < huff_stream_len) ? (uint32_t)huff_stream[byte_pos + 1u] : 0u;
+                uint32_t b2 = (byte_pos + 2u < huff_stream_len) ? (uint32_t)huff_stream[byte_pos + 2u] : 0u;
+                uint32_t key = (((b0 << 16) | (b1 << 8) | b2) >> (12u - bit_off)) & 0xFFFu;
+                uint16_t entry = huff_lut[key];
+                zg[j] = (int8_t)(uint8_t)(entry & 0xFFu);
+                bpos += (uint32_t)(entry >> 8);
+            }
+        }
+    }
+    return GLC_UNI_OK;
+}
+
 static void bf16_write_u64_le(uint8_t *p, uint64_t v) {
     for (int i = 0; i < 8; ++i) {
         p[i] = (uint8_t)((v >> (8 * i)) & 0xFFu);

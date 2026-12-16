@@ -66,8 +66,8 @@ def test_pyproject_toml_schema_and_vllm_entry_points():
 
     assert data["build-system"]["build-backend"] == "setuptools.build_meta"
     assert data["project"]["name"] == "georefine-runtime"
-    assert data["project"]["version"] == "3.8.0"
-    assert georefine_runtime.__version__ == "3.8.0"
+    assert data["project"]["version"] == "3.8.1"
+    assert georefine_runtime.__version__ == "3.8.1"
 
     assert data["project"]["scripts"]["georefine-serve"] == "georefine_runtime.serve_cli:main"
 
@@ -105,7 +105,7 @@ def test_build_real_wheel_and_verify_contents():
                 shutil.rmtree(artifact_dir)
     assert proc.returncode == 0, f"pip wheel failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    wheels = sorted(WHEEL_OUT_DIR.glob("georefine_runtime-3.8.0-*.whl"))
+    wheels = sorted(WHEEL_OUT_DIR.glob("georefine_runtime-3.8.1-*.whl"))
     assert len(wheels) == 1, f"Expected 1 wheel in {WHEEL_OUT_DIR}, found {wheels}"
     whl_path = wheels[0]
 

@@ -167,7 +167,16 @@ class MmapQ8PLEEmbeddingTorch(nn.Module):
     resident bytes at exactly `0`.
     """
 
-    def __init__(self, ple_file: str | Path, tensor_name: str, num_rows: int, dims: int) -> None:
+    def __init__(
+        self,
+        ple_file: str | Path,
+        tensor_name: str,
+        num_rows: int,
+        dims: int,
+        *,
+        q8_base: int | None = None,
+        sc_base: int | None = None,
+    ) -> None:
         super().__init__()
         self._fpath = str(ple_file)
         self._tensor_name = str(tensor_name)
@@ -175,14 +184,39 @@ class MmapQ8PLEEmbeddingTorch(nn.Module):
         self._dims = int(dims)
         self._fh = open(self._fpath, "rb")
         self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
-        data_start, hdr = _parse_safetensors_header(self._fpath)
-        q8_key = f"{self._tensor_name}.q8"
-        sc_key = f"{self._tensor_name}.scale"
-        if q8_key not in hdr or sc_key not in hdr:
-            self.close()
-            raise KeyError(f"Missing {q8_key!r} or {sc_key!r} in PLE file {self._fpath}")
-        self._q8_base = data_start + int(hdr[q8_key]["data_offsets"][0])
-        self._sc_base = data_start + int(hdr[sc_key]["data_offsets"][0])
+        if q8_base is not None and sc_base is not None:
+            self._q8_base = int(q8_base)
+            self._sc_base = int(sc_base)
+        else:
+            data_start, hdr = _parse_safetensors_header(self._fpath)
+            q8_key = f"{self._tensor_name}.q8"
+            sc_key = f"{self._tensor_name}.scale"
+            if q8_key not in hdr or sc_key not in hdr:
+                self.close()
+                raise KeyError(f"Missing {q8_key!r} or {sc_key!r} in PLE file {self._fpath}")
+            self._q8_base = data_start + int(hdr[q8_key]["data_offsets"][0])
+            self._sc_base = data_start + int(hdr[sc_key]["data_offsets"][0])
+
+    @classmethod
+    def from_glcu(
+        cls,
+        glcu_file: str | Path,
+        q8_file_offset: int,
+        scale_file_offset: int,
+        num_rows: int,
+        dims: int,
+        *,
+        tensor_name: str = "ple.ngram_embedding",
+    ) -> "MmapQ8PLEEmbeddingTorch":
+        """Open a 4096-byte page-aligned raw Q8 PLE table directly inside a `.glcu` file (0 GPU VRAM)."""
+        return cls(
+            glcu_file,
+            tensor_name,
+            num_rows,
+            dims,
+            q8_base=int(q8_file_offset),
+            sc_base=int(scale_file_offset),
+        )
 
     def resident_bytes(self) -> int:
         """GPU VRAM bytes resident on-device (always 0 — backed by host OS mmap)."""
@@ -320,7 +354,7 @@ def pack_bw16_pack6_torch(
             if isinstance(cid, torch.Tensor)
             else np.ascontiguousarray(cid, dtype=np.uint8)
         )
-        out["cid"] = torch.from_numpy(cid_np)
+        out["cid"] = torch.from_numpy(np.array(cid_np, dtype=np.uint8, copy=True))
 
     out["meta"] = torch.tensor([N, K, int(bool(fwht64)), has_gsr64, int(bool(fwht64_sequency))], dtype=torch.int64)
     return out

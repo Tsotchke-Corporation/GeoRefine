@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "3.8.0"
+__version__ = "3.8.1"
 
 from georefine_runtime.hf_quantizer import (
     GeoRefineHfQuantizationConfig,
@@ -15,6 +15,10 @@ from georefine_runtime.mlx_adapter import (
     BW16Pack6Linear,
     E4M8Linear,
     convert_mlx_model_to_georefine,
+)
+from georefine_runtime.pack_qwen4_facet_to_glcu import (
+    estimate_qwen4_35b_glcu_disk_bytes,
+    pack_qwen4_facet_to_glcu,
 )
 from georefine_runtime.qwen4_facet_torch import (
     FacetBW16Linear,
@@ -79,9 +83,11 @@ __all__ = [
     "__version__",
     "convert_mlx_model_to_georefine",
     "detect_facet_repo_format",
+    "estimate_qwen4_35b_glcu_disk_bytes",
     "load_facet_model",
     "load_facet_safetensors_weights_into_model",
     "pack_bw16_pack6_torch",
+    "pack_qwen4_facet_to_glcu",
     "register_all",
     "register_hf_quantizer",
     "register_sglang_quantization",

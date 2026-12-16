@@ -397,6 +397,28 @@ def load_glc_uni_core_lib(explicit_path: str | None = None) -> ctypes.CDLL | Non
     ]
     lib.glc_uni_fused_gemv_bw16_huff_gsr64.restype = ctypes.c_int
 
+    if hasattr(lib, "glc_uni_bw16_huff_decode_z_i8"):
+        lib.glc_uni_bw16_huff_decode_z_i8.argtypes = [
+            ctypes.c_void_p,  # huff_stream
+            ctypes.c_size_t,  # huff_stream_len
+            ctypes.c_void_p,  # grp_bit_off
+            ctypes.c_void_p,  # huff_lut
+            ctypes.c_void_p,  # out_z (int8*)
+            ctypes.c_uint32,  # out_features
+            ctypes.c_uint32,  # in_features
+        ]
+        lib.glc_uni_bw16_huff_decode_z_i8.restype = ctypes.c_int
+
+    if hasattr(lib, "glc_uni_rans16_encode"):
+        lib.glc_uni_rans16_encode.argtypes = [
+            ctypes.c_void_p,  # in_syms
+            ctypes.c_size_t,  # n
+            ctypes.c_void_p,  # out_buf
+            ctypes.c_size_t,  # out_cap
+            ctypes.POINTER(ctypes.c_size_t),  # out_len
+        ]
+        lib.glc_uni_rans16_encode.restype = ctypes.c_int
+
     return lib
 
 
@@ -1036,6 +1058,27 @@ class GLCUniArchiveReader:
             raise ValueError(f"GLC-UNI1 archive_identity_sha256 mismatch: {actual} != {expected}")
         return True
 
+    def verify_shards_sha256(self) -> bool:
+        """Verify streaming SHA-256 of every `.glcu` shard listed in `manifest['shard_sha256']` (fail-closed)."""
+        shard_hashes = self.manifest.get("shard_sha256")
+        if not isinstance(shard_hashes, Mapping) or not shard_hashes:
+            return True
+        for sname, expected in shard_hashes.items():
+            sp = self.model_dir / str(sname)
+            if not sp.is_file():
+                raise FileNotFoundError(f"Missing GLC-UNI1 shard file: {sp}")
+            h = hashlib.sha256()
+            with sp.open("rb") as sf:
+                while True:
+                    chunk = sf.read(8 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            actual = h.hexdigest()
+            if actual != str(expected):
+                raise ValueError(f"GLC-UNI1 shard SHA-256 mismatch on {sname!r}: {actual} != {expected}")
+        return True
+
     def _decode_plane(self, pb: bytes, coder_id: int, width_bits: int, n_expected: int) -> np.ndarray:
         if coder_id == 0:
             if width_bits == 8:
@@ -1076,6 +1119,12 @@ class GLCUniArchiveReader:
             return _rans16_decode_py(pb, n_expected)
         raise ValueError(f"Unsupported GLC-UNI1 coder_id={coder_id}")
 
+    def shard_path_for(self, ent: Mapping[str, Any]) -> Path:
+        sf = ent.get("shard_file")
+        if sf:
+            return self.model_dir / str(sf)
+        return self.blob_path
+
     def _read_frame(self, fh: Any, ent: dict[str, Any]) -> tuple[int, dict[str, Any], bytes]:
         fh.seek(int(ent["offset"]))
         chunk = fh.read(int(ent["nbytes"]))
@@ -1097,9 +1146,10 @@ class GLCUniArchiveReader:
         if ent.get("kind") != "torch_tensor":
             raise ValueError(f"Tensor {name!r} is kind={ent.get('kind')!r}, not 'torch_tensor'")
 
-        own_fh = fh is None
+        shard_p = self.shard_path_for(ent)
+        own_fh = fh is None or shard_p != self.blob_path
         if own_fh:
-            fh = self.blob_path.open("rb")
+            fh = shard_p.open("rb")
         try:
             flags, meta, body = self._read_frame(fh, ent)
         finally:
@@ -1189,9 +1239,10 @@ class GLCUniArchiveReader:
         if ent.get("kind") != "bw16_gsr64":
             raise ValueError(f"Tensor {name!r} is kind={ent.get('kind')!r}, not 'bw16_gsr64'")
 
-        own_fh = fh is None
+        shard_p = self.shard_path_for(ent)
+        own_fh = fh is None or shard_p != self.blob_path
         if own_fh:
-            fh = self.blob_path.open("rb")
+            fh = shard_p.open("rb")
         try:
             flags, meta, body = self._read_frame(fh, ent)
         finally:
@@ -1359,6 +1410,176 @@ class GLCUniArchiveReader:
             esc_z=esc_z,
             scales_f16=scales_f16_arr,
         )
+
+    def decode_bw16_pack6_group(self, name: str, *, fh: Any = None) -> dict[str, torch.Tensor]:
+        """Decode a `kind='bw16_pack6_moe'` or `'bw16_pack6_linear'` GLC-UNI1 entry back to bit-exact Pack6 tensors."""
+        from georefine_runtime.pack_qwen4_facet_to_glcu import decode_bw16_huff_z_codes
+        from georefine_runtime.qwen4_facet_torch import pack_bw16_pack6_torch
+
+        ent = self.tensors[name]
+        kind = ent.get("kind")
+        if kind not in ("bw16_pack6_moe", "bw16_pack6_linear"):
+            raise ValueError(f"Tensor {name!r} is kind={kind!r}, not 'bw16_pack6_moe'/'bw16_pack6_linear'")
+
+        shard_p = self.shard_path_for(ent)
+        own_fh = fh is None or shard_p != self.blob_path
+        if own_fh:
+            fh = shard_p.open("rb")
+        try:
+            _, meta, body = self._read_frame(fh, ent)
+        finally:
+            if own_fh:
+                fh.close()
+
+        pos = 0
+        sec_map: dict[str, tuple[dict[str, Any], bytes]] = {}
+        for sec in meta["sections"]:
+            nb = int(sec["nbytes"])
+            sec_map[sec["name"]] = (sec, body[pos : pos + nb])
+            pos += nb
+
+        shape = [int(d) for d in meta["shape"]]
+        is_moe = bool(meta.get("is_moe", kind == "bw16_pack6_moe"))
+        z_coder = str(meta.get("z_coder", "bw16_huff"))
+        if z_coder == "bw16_huff":
+            hs = np.frombuffer(sec_map["huff_stream"][1], dtype=np.uint8)
+            go_sec, go_b = sec_map["grp_bit_off_z"]
+            go = np.frombuffer(zlib.decompress(go_b), dtype=np.uint32).reshape(go_sec["shape"])
+            hl = np.frombuffer(sec_map["huff_lut"][1], dtype=np.uint16)
+            total_rows = shape[0] * shape[1] if is_moe else shape[0]
+            in_f = shape[2] if is_moe else shape[1]
+            z_2d = decode_bw16_huff_z_codes(hs, go, hl, total_rows, in_f, core_lib=self.core_lib)
+            z_all = np.ascontiguousarray(z_2d.reshape(shape), dtype=np.int8)
+        elif z_coder == "zlib":
+            z_all = np.ascontiguousarray(
+                np.frombuffer(zlib.decompress(sec_map["z_codes_z"][1]), dtype=np.int8).reshape(shape)
+            )
+        else:
+            raise ValueError(f"Unsupported bw16_pack6 z_coder={z_coder!r}")
+
+        gs_np: np.ndarray | None = None
+        if "group_scale_z" in sec_map:
+            gs_sec, gs_b = sec_map["group_scale_z"]
+            gs_np = np.ascontiguousarray(
+                np.frombuffer(zlib.decompress(gs_b), dtype=np.float16).reshape(gs_sec["shape"])
+            )
+        rs_np: np.ndarray | None = None
+        if "row_scale" in sec_map:
+            rs_sec, rs_b = sec_map["row_scale"]
+            rs_np = np.ascontiguousarray(np.frombuffer(rs_b, dtype=np.float32).reshape(rs_sec["shape"]))
+        cid_np: np.ndarray | None = None
+        if "cid_z" in sec_map:
+            cid_sec, cid_b = sec_map["cid_z"]
+            cid_np = np.ascontiguousarray(
+                np.frombuffer(zlib.decompress(cid_b), dtype=np.uint8).reshape(cid_sec["shape"])
+            )
+        meta_arr = np.asarray(meta["meta"], dtype=np.int64)
+
+        if self.verify_tensor_sha256:
+            expected_sha = meta.get("source_sha256") or ent.get("source_sha256")
+            if expected_sha:
+                h = hashlib.sha256()
+                h.update(z_all.tobytes())
+                if gs_np is not None:
+                    h.update(gs_np.tobytes())
+                if rs_np is not None:
+                    h.update(rs_np.tobytes())
+                if cid_np is not None:
+                    h.update(cid_np.tobytes())
+                h.update(meta_arr.tobytes())
+                actual_sha = h.hexdigest()
+                if actual_sha != expected_sha:
+                    raise ValueError(f"SHA-256 mismatch on {name!r}: {actual_sha} != {expected_sha}")
+
+        if is_moe:
+            E = shape[0]
+            fwht64 = bool(meta_arr[3]) if meta_arr.size > 3 else False
+            p0s, p1s, p2s, rptrs = [], [], [], []
+            ecols, ezs = [], []
+            eoff = [0]
+            for e in range(E):
+                sc_e = gs_np[e] if gs_np is not None else (rs_np[e] if rs_np is not None else 1.0)
+                cid_e = cid_np[e] if cid_np is not None else None
+                d = pack_bw16_pack6_torch(z_all[e], sc_e, cid=cid_e, fwht64=fwht64)
+                p0s.append(d["p0"])
+                p1s.append(d["p1"])
+                p2s.append(d["p2"])
+                rptrs.append(d["esc_row_ptr"])
+                n_esc = int(d["esc_row_ptr"][-1].item())
+                if n_esc > 0:
+                    ecols.append(d["esc_col"][:n_esc])
+                    ezs.append(d["esc_z"][:n_esc])
+                eoff.append(eoff[-1] + n_esc)
+            out_dict: dict[str, torch.Tensor] = {
+                "p0": torch.stack(p0s, dim=0),
+                "p1": torch.stack(p1s, dim=0),
+                "p2": torch.stack(p2s, dim=0),
+                "esc_row_ptr": torch.stack(rptrs, dim=0),
+                "esc_expert_offset": torch.tensor(eoff, dtype=torch.int64),
+                "esc_col": torch.cat(ecols, dim=0) if ecols else torch.zeros(1, dtype=torch.int16),
+                "esc_z": torch.cat(ezs, dim=0) if ezs else torch.zeros(1, dtype=torch.int8),
+                "meta": torch.from_numpy(meta_arr.copy()),
+            }
+            if gs_np is not None:
+                out_dict["group_scale"] = torch.from_numpy(gs_np.copy())
+            if rs_np is not None:
+                out_dict["row_scale"] = torch.from_numpy(rs_np.copy())
+            if cid_np is not None:
+                out_dict["cid"] = torch.from_numpy(cid_np.copy())
+            return out_dict
+
+        fwht64 = bool(meta_arr[2]) if meta_arr.size > 2 else False
+        sc_2d = gs_np if gs_np is not None else (rs_np if rs_np is not None else 1.0)
+        out_2d = pack_bw16_pack6_torch(z_all, sc_2d, cid=cid_np, fwht64=fwht64)
+        out_2d["meta"] = torch.from_numpy(meta_arr.copy())
+        return out_2d
+
+    def get_mmap_ple_info(self, name: str) -> dict[str, Any]:
+        """Return page-aligned `.glcu` file offsets for a `kind='mmap_q8_ple'` entry (0 GPU VRAM)."""
+        ent = self.tensors[name]
+        if ent.get("kind") != "mmap_q8_ple":
+            raise ValueError(f"Tensor {name!r} is kind={ent.get('kind')!r}, not 'mmap_q8_ple'")
+        shard_p = self.shard_path_for(ent)
+        q8_off = int(ent["q8_file_offset"])
+        sc_off = int(ent["scale_file_offset"])
+        q8_nb = int(ent["q8_nbytes"])
+        sc_nb = int(ent["scale_nbytes"])
+        if self.verify_tensor_sha256:
+            with shard_p.open("rb") as pf:
+                # Validate self-describing GLC-UNI1 header at ent["offset"]
+                frame_off = int(ent["offset"])
+                pf.seek(frame_off)
+                hdr14 = pf.read(14)
+                if len(hdr14) < 14:
+                    raise ValueError(f"Truncated mmap_q8_ple GLC-UNI1 header on {name!r}")
+                magic, ver, flags, hdr_len = struct.unpack("<8sBBI", hdr14)
+                if magic != GLC_UNI_MAGIC or ver != 1:
+                    raise ValueError(f"Invalid mmap_q8_ple GLC-UNI1 magic on {name!r}: {magic!r}")
+                hdr_bytes = pf.read(hdr_len)
+                if flags & 2:
+                    hdr_bytes = zlib.decompress(hdr_bytes)
+                fmeta = json.loads(hdr_bytes.decode("utf-8"))
+                if "q8_rel_offset" in fmeta and frame_off + int(fmeta["q8_rel_offset"]) != q8_off:
+                    raise ValueError(f"mmap_q8_ple q8_file_offset mismatch on {name!r}")
+                if "scale_rel_offset" in fmeta and frame_off + int(fmeta["scale_rel_offset"]) != sc_off:
+                    raise ValueError(f"mmap_q8_ple scale_file_offset mismatch on {name!r}")
+                expected_sha = ent.get("source_sha256")
+                if expected_sha:
+                    h = hashlib.sha256()
+                    pf.seek(q8_off)
+                    h.update(pf.read(q8_nb))
+                    pf.seek(sc_off)
+                    h.update(pf.read(sc_nb))
+                    actual_sha = h.hexdigest()
+                    if actual_sha != expected_sha:
+                        raise ValueError(f"SHA-256 mismatch on mmap_q8_ple {name!r}: {actual_sha} != {expected_sha}")
+        return {
+            "shard_path": shard_p,
+            "q8_file_offset": q8_off,
+            "scale_file_offset": sc_off,
+            "shape": [int(d) for d in ent["shape"]],
+            "source_sha256": ent.get("source_sha256"),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2308,10 +2529,14 @@ def load_facet_glcu_weights_into_vllm_model(
     target_dev = _infer_model_device(model, device)
     named_mods = dict(model.named_modules())
 
-    # 1. Group BW16 tensors by target module (handling fused qkv_proj, gate_up_proj, in_proj_qkvz)
+    # 1. Group BW16 tensors by target module (handling fused qkv_proj, gate_up_proj, in_proj_qkvz,
+    #    plus Qwen4 unified `.glcu` kinds: bw16_pack6_moe, bw16_pack6_linear, mmap_q8_ple)
     bw16_groups: dict[str, list[tuple[int, str]]] = {}
     bw16_unmatched: list[str] = []
     torch_tensor_names: list[str] = []
+    bw16_pack6_moe_names: list[str] = []
+    bw16_pack6_linear_names: list[str] = []
+    mmap_ple_names: list[str] = []
 
     for tname, ent in reader.tensors.items():
         kind = ent.get("kind")
@@ -2334,6 +2559,12 @@ def load_facet_glcu_weights_into_vllm_model(
                 bw16_unmatched.append(tname)
         elif kind == "torch_tensor":
             torch_tensor_names.append(tname)
+        elif kind == "bw16_pack6_moe":
+            bw16_pack6_moe_names.append(tname)
+        elif kind == "bw16_pack6_linear":
+            bw16_pack6_linear_names.append(tname)
+        elif kind == "mmap_q8_ple":
+            mmap_ple_names.append(tname)
 
     bw16_loaded = 0
     bw16_resident_bytes = 0
@@ -2643,6 +2874,124 @@ def load_facet_glcu_weights_into_vllm_model(
                 if not bound:
                     skipped_uninstantiated += 1
 
+    # Bind 0-GiB OS-mmap Q8 PLE tables directly from `.glcu` (if present)
+    ple_tables_mapped = 0
+    moe_layers_bound = 0
+    if mmap_ple_names or bw16_pack6_moe_names or bw16_pack6_linear_names:
+        from georefine_runtime.qwen4_facet_torch import (
+            FacetBW16Linear,
+            FacetBW16MoE,
+            MmapQ8PLEEmbeddingTorch,
+            _normalize_safetensors_key_candidates,
+            _resolve_layers_list,
+        )
+
+        layers_list = _resolve_layers_list(model)
+        use_scales_f16 = _env_flag("GEOREFINE_FACET_SCALES_F16")
+
+        if mmap_ple_names and layers_list is not None:
+            for pname in sorted(mmap_ple_names):
+                pinfo = reader.get_mmap_ple_info(pname)
+                V_ple, D_ple = pinfo["shape"][0], pinfo["shape"][1]
+                layer_target: int | None = None
+                if "layers." in pname:
+                    try:
+                        layer_target = int(pname.split("layers.")[1].split(".")[0])
+                    except ValueError:
+                        layer_target = None
+                for lidx, layer in enumerate(layers_list):
+                    if layer_target is not None and lidx != layer_target:
+                        continue
+                    ple_mod = getattr(layer, "ple", None)
+                    if ple_mod is not None and hasattr(ple_mod, "ple_embedding"):
+                        ple_mod.ple_embedding.ngram_embedding = MmapQ8PLEEmbeddingTorch.from_glcu(
+                            pinfo["shard_path"],
+                            pinfo["q8_file_offset"],
+                            pinfo["scale_file_offset"],
+                            V_ple,
+                            D_ple,
+                            tensor_name=pname,
+                        )
+                        ple_tables_mapped += 1
+
+        if bw16_pack6_moe_names and layers_list is not None:
+            cfg_path = reader.model_dir / "config.json"
+            cfg_dict = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+            text_cfg = cfg_dict.get("text_config", cfg_dict) if isinstance(cfg_dict, dict) else {}
+            resolved_top_k = int(text_cfg.get("num_experts_per_tok", cfg_dict.get("num_experts_per_tok", 8)))
+
+            moe_gu_glcu: dict[int, dict[str, torch.Tensor]] = {}
+            moe_dn_glcu: dict[int, dict[str, torch.Tensor]] = {}
+            for mname in sorted(bw16_pack6_moe_names):
+                if "layers." not in mname:
+                    continue
+                lidx = int(mname.split("layers.")[1].split(".")[0])
+                decoded_grp = reader.decode_bw16_pack6_group(mname)
+                if ".mlp.experts.gate_up_proj" in mname:
+                    moe_gu_glcu[lidx] = decoded_grp
+                elif ".mlp.experts.down_proj" in mname:
+                    moe_dn_glcu[lidx] = decoded_grp
+
+            for lidx in sorted(moe_gu_glcu.keys()):
+                if lidx not in moe_dn_glcu or lidx >= len(layers_list):
+                    continue
+                gu_d = moe_gu_glcu[lidx]
+                dn_d = moe_dn_glcu[lidx]
+                gu_m = [int(v) for v in gu_d["meta"].tolist()]
+                dn_m = [int(v) for v in dn_d["meta"].tolist()]
+                old_mlp = layers_list[lidx].mlp
+                new_mlp = FacetBW16MoE(
+                    gate=getattr(old_mlp, "gate"),
+                    shared_expert=getattr(old_mlp, "shared_expert", None),
+                    shared_expert_gate=getattr(old_mlp, "shared_expert_gate", None),
+                    gu_packed=gu_d,
+                    gu_meta=(gu_m[0], gu_m[1], gu_m[2], bool(gu_m[3]), bool(gu_m[4])),
+                    dn_packed=dn_d,
+                    dn_meta=(dn_m[0], dn_m[1], dn_m[2], bool(dn_m[3]), bool(dn_m[4])),
+                    top_k=resolved_top_k,
+                    device=target_dev,
+                    scales_f16=use_scales_f16,
+                )
+                layers_list[lidx].mlp = new_mlp
+                bw16_resident_bytes += new_mlp.resident_bytes()
+                moe_layers_bound += 1
+
+        for lname in sorted(bw16_pack6_linear_names):
+            parts = reader.decode_bw16_pack6_group(lname)
+            meta_vals = [int(v) for v in parts["meta"].tolist()] if "meta" in parts else []
+            fwht64 = bool(meta_vals[2]) if len(meta_vals) > 2 else False
+            fwht64_seq = bool(meta_vals[4]) if len(meta_vals) > 4 else False
+            mod_prefix = _strip_weight_suffix(lname)
+            target_mod_name = None
+            for cand in _normalize_safetensors_key_candidates(mod_prefix):
+                if cand in named_mods:
+                    target_mod_name = cand
+                    break
+            if target_mod_name is None:
+                continue
+            parent_name, _, leaf_name = target_mod_name.rpartition(".")
+            parent_mod = named_mods[parent_name] if parent_name else model
+            old_lin = getattr(parent_mod, leaf_name)
+            new_lin = FacetBW16Linear(
+                parts["p0"],
+                parts["p1"],
+                parts["p2"],
+                group_scale=parts.get("group_scale"),
+                row_scale=parts.get("row_scale"),
+                cid=parts.get("cid"),
+                esc_row_ptr=parts.get("esc_row_ptr"),
+                esc_col=parts.get("esc_col"),
+                esc_z=parts.get("esc_z"),
+                bias=getattr(old_lin, "bias", None),
+                fwht64=fwht64,
+                fwht64_sequency=fwht64_seq,
+                device=target_dev,
+                scales_f16=use_scales_f16,
+            )
+            setattr(parent_mod, leaf_name, new_lin)
+            bw16_resident_bytes += new_lin.resident_bytes()
+            bw16_loaded += 1
+
     return {
         "schema": "georefine.vllm_facet_glcu_load_receipt.v1",
         "model_dir": str(reader.model_dir),
@@ -2651,6 +3000,9 @@ def load_facet_glcu_weights_into_vllm_model(
         "bw16_modules_bound": len(bw16_groups),
         "bw16_unmatched": bw16_unmatched,
         "bw16_resident_bytes": bw16_resident_bytes,
+        "moe_layers_bound": moe_layers_bound,
+        "ple_tables_mapped": ple_tables_mapped,
+        "ple_gpu_bytes": 0,
         "dense_loaded": dense_loaded,
         "skipped_uninstantiated": skipped_uninstantiated,
         "device": str(target_dev),
