@@ -57,7 +57,13 @@ Built via Tsotchke Corporation's 5-stage Full-BF16 MPOA directly on official `Qw
 |---|---:|---:|---:|---:|---:|---:|
 | `Qwen/Qwen3.8-27B` (BF16) | 97.00% | 82.50% | 20.31% | 87.50% (35/40) | 54.71 GB | 54.71 GB |
 | **Selenite-Qwen3.8-27B-Abliterated-Clear** (BCTX v2, bit-exact) | **97.00%** | **82.00%** | **15.62%** | **87.50%** (35/40) | **35.84 GB** (`1.53x`) | 54.71 GB |
-| **Selenite-Qwen3.8-27B-Abliterated-Facet** (`.glcu`, BW16 Λ₁₆) | **96.50%** | **81.00%** | **17.19%** | **87.50%** (35/40) | **20.22 GB** (`2.71x`) | **27.36 GB** (`2.00x`, saves `27.35 GB`) |
+| **Selenite-Qwen3.8-27B-Abliterated-Facet** (`.glcu`, BW16 Λ₁₆) | **96.50%** | **81.00%** | — *(clean 1024-tok eval in progress)* | **87.50%** (35/40) | **20.22 GB** (`2.71x`) | **22.23 GB** Pack6 (`q4` head + CPU embed + `f16` scales) / **~17.1 GB** BW16-Huff (`3.21x`, fits 24 GB GPU) |
+
+**Low-VRAM Facet Serving Flags (`georefine-runtime` `vllm_facet_bw16_plugin.py`):**
+- `GEOREFINE_FACET_CPU_EMBED=1` — keeps `embed_tokens` in CPU RAM (`-2.54 GB` VRAM on 27B, bit-exact `max_diff = 0.0`)
+- `GEOREFINE_FACET_LM_HEAD_QUANT=q8|q4` — chunked per-group-64 INT8 (`-1.23 GB`, `cos = 0.99998`) or INT4 (`-1.83 GB`, `cos = 0.9961`) `lm_head` with zero dense BF16 peak
+- `GEOREFINE_FACET_SCALES_F16=1` — keeps native `.glcu` `float16` scales in VRAM (`-0.76 GB`, bit-exact `max_diff = 0.0`)
+- Combined with `--language-model-only` (`-1.00 GB` vision offload) and `BW16-Huff` (`-5.09 GB` vs Pack6), resident 27B weights drop from `54.71 GB` BF16 to **`~17.1 GB` (`3.21x` VRAM compression)**, leaving ~7 GB free for KV-cache on a single 24 GB RTX 3090/4090.
 
 ## Unified GLC-UNI1 Decode Runtime (C17, CUDA, HIP, and Eshkol)
 
