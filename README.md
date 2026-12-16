@@ -5,7 +5,7 @@ Copyright 2026 Tsotchke Corporation. The codec, runtime, and verifier source are
 
 GeoRefine compresses pretrained BF16 checkpoints into reversible and certified runtime formats served without keeping a dense copy of every coded weight resident in GPU memory. This repository contains the Apache-2.0 codecs, native decode runtimes (`glc-uni-runtime`, `context-runtime`, and TBE1.x `glc-loader`), independent verifier, and cryptographic receipts.
 
-Published compressed models live under the [Tsotchke Corporation organization on Hugging Face](https://huggingface.co/Tsotchke-Corporation) using the unified **`Selenite-{Parent}-{Tier}`** series, including [Selenite-Qwen3.8-27B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear) (formerly `Qwen3.8-27B-GeoRefine-Context`), [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear) (formerly `Qwen3.8-27B-GeoRefine-Context-abliterated`), [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear), and [Selenite-Qwen3.8-27B-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Facet). The earlier TBE1.x release remains preserved under its original name [Qwen3.8-27B-GeoRefine-TBE](https://huggingface.co/Tsotchke-Corporation/Qwen3.8-27B-GeoRefine-TBE).
+Published compressed models live under the [Tsotchke Corporation organization on Hugging Face](https://huggingface.co/Tsotchke-Corporation) using the unified **`Selenite-{Parent}-{Tier}`** series, including [Selenite-Qwen3.8-27B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear) (formerly `Qwen3.8-27B-GeoRefine-Context`), [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear) (formerly `Qwen3.8-27B-GeoRefine-Context-abliterated`), [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear), [Selenite-Qwen4-35B-A3B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Abliterated-Clear), [Selenite-Qwen3.8-27B-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Facet), [Selenite-Qwen4-35B-A3B-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Facet), and [Selenite-Qwen4-35B-A3B-Abliterated-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Abliterated-Facet). The earlier TBE1.x release remains preserved under its original name [Qwen3.8-27B-GeoRefine-TBE](https://huggingface.co/Tsotchke-Corporation/Qwen3.8-27B-GeoRefine-TBE).
 
 ## Selenite Release Tiers
 
@@ -13,10 +13,41 @@ Tsotchke Corporation organizes compressed models under `Selenite-{Parent}-{Tier}
 
 | Tier | Codec / Container | Verification Contract | Published Selenite Checkpoints |
 |---|---|---|---|
-| `Clear` | Context codec v2 (`BCTX`/`PPCX`, `bitexact-predictive-context-package-v1`) | Bit-exact lossless BF16 restoration (`1.52x-1.53x+` smaller, zero quantization) | [Selenite-Qwen3.8-27B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear) (`36.314 GB`, `1.530696x`), [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear) (`36.320 GB`, `1.530448x`), [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear) (`74.550 GB`, `1.524513x`, `1,466/1,466` exact) |
-| `Facet` | Unified `.glcu` (`GLC-UNI1`, `BW16` weights + `GLC-KV` `K4/V4`) | `63 of 63` FP32 SAE-certified (`>= 0.975`) and bit-exact container roundtrip | [Selenite-Qwen3.8-27B-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Facet) (`20.944 GB`, `2.6124x`, `5.47 bpw`) |
+| `Clear` | Context codec v2 (`BCTX`/`PPCX`, `bitexact-predictive-context-package-v1`) & `E4M8` | Bit-exact lossless BF16 restoration (`1.52x-1.53x+` smaller, zero quantization) | [Selenite-Qwen3.8-27B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Clear) (`36.314 GB`, `1.530696x`), [Selenite-Qwen3.8-27B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Abliterated-Clear) (`36.320 GB`, `1.530448x`), [Selenite-Qwen4-35B-A3B-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Clear) (`74.550 GB`, `1.524513x`, `1,466/1,466` exact), [Selenite-Qwen4-35B-A3B-Abliterated-Clear](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Abliterated-Clear) (`74.59 GB`, `1.524x`) |
+| `Facet` | Unified `.glcu` (`GLC-UNI1`) & native `BW16-Pack6` (`FWHT-64` + `GSR-64` + lossless CSR tails + `GLC-KV` `K4/V4`) | Live GPU forward-pass certified (`KL <= 0.018`, `min_layer_cos >= 0.990`), paired downstream benchmarks, `63/63` SAE certified on 27B | [Selenite-Qwen3.8-27B-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen3.8-27B-Facet) (`20.944 GB`, `2.6124x`, `5.47 bpw`), [Selenite-Qwen4-35B-A3B-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Facet) (`32.09 GiB` live GPU VRAM, `0 GiB` PLE), [Selenite-Qwen4-35B-A3B-Abliterated-Facet](https://huggingface.co/Tsotchke-Corporation/Selenite-Qwen4-35B-A3B-Abliterated-Facet) (`32.09 GiB` live GPU VRAM, `0/20` refusals) |
 | `Focal` | Unified `.glcu` (`GLC-UNI1`, `mixed128` sub-byte weights) | Compact, surgically weakpoint-repaired, constitutionally aligned edge checkpoint | In qualification |
 | `Prism` | Native non-Euclidean mixed-curvature `qLLM` | Curved-manifold attention and mixture architecture | In qualification |
+
+**Hugging Face Collections:** [Selenite-Qwen4-35B-A3B](https://huggingface.co/collections/Tsotchke-Corporation/selenite-qwen4-35b-a3b-6b21835578928de6f579d9d7) · [Selenite-Qwen3.8-27B](https://huggingface.co/collections/Tsotchke-Corporation/selenite-qwen38-27b-6b2183548286e6dede91dad6) · [Selenite Facet — Certified Lossless](https://huggingface.co/collections/Tsotchke-Corporation/selenite-facet-certified-lossless-6b2183537564a803f36f1af0) · [Selenite Clear — Bit-Exact Lossless](https://huggingface.co/collections/Tsotchke-Corporation/selenite-clear-bit-exact-lossless-6b218353034ac9b7321ed056)
+
+## Unified Zero-Lock-In Serving Runtime (`georefine-runtime` & `llama.cpp`)
+
+The [`georefine-runtime/`](georefine-runtime/) package and [`upstream/llama_cpp_e4m8_bw16/`](upstream/llama_cpp_e4m8_bw16/) patch kit deliver GeoRefine's live VRAM savings and fused `E4M8` / `BW16-Pack6` decode kernels directly inside stock inference engines with zero forks:
+
+- **vLLM:** Auto-discovered `vllm.general_plugins` entry points (`--quantization georefine_facet_bw16` / `georefine_clear_e4m8`).
+- **SGLang:** Drop-in quantization registry adapter (`georefine_runtime.sglang_adapter.register_sglang_quantization()`).
+- **Apple Silicon `mlx-lm`:** Native Metal `E4M8` Clear and `BW16-Pack6` Facet kernels plus zero-RAM `mmap` PLE embedding loader (`georefine_runtime.qwen4_facet_bw16_mlx_loader`, `georefine_runtime.qwen4_e4m8_mlx_loader`), measured `1.38x-2.21x` faster than dense BF16 Metal GEMV on M2 Ultra.
+- **Hugging Face `transformers`:** Drop-in quantizer integration (`georefine_runtime.hf_quantizer.register_hf_quantizer()`).
+- **`llama.cpp` / Ollama / LM Studio:** Native GGML `GGML_TYPE_Q_E4M8` and `GGML_TYPE_Q_BW16_PACK6` CPU, CUDA, and Metal kernels in [`upstream/llama_cpp_e4m8_bw16/`](upstream/llama_cpp_e4m8_bw16/).
+
+```bash
+pip install ./georefine-runtime
+```
+
+### Selenite-Qwen4-35B-A3B-Facet: Live Packed VRAM, CUDA Kernels & Paired Benchmarks
+
+Measured on **NVIDIA RTX PRO 6000 Blackwell (96 GB)** with end-to-end disk reload (TF32 disabled, `int64` PLE hash-offsets preserved exact):
+
+- **Live Packed GPU VRAM (`2,782` tensors):** **`32.093 GiB`** (`34.46 GB`) allocated (`32.878 GiB` in `nvidia-smi`) with **`0.0 GiB` GPU VRAM** for the `20.80 GB` off-GPU `mmap` PLE table — saving **`34.10 GiB` (`51.5%` / `2.06x`)** vs active BF16 (`66.193 GiB`) and **`72.25 GiB` (`69.2%` / `3.25x`)** vs full BF16 (`104.343 GiB`).
+- **Cold-L2 CUDA `BW16-Pack6` GEMV (`>200 MB` L2 flush ring):** `2048x8192 M=2` **`1.40x` faster** (`0.0352 ms` vs `0.0493 ms`), `4096x2048 M=1` **`1.33x`**, `8192x2048 M=1` **`1.30x`**, `2048x8192 M=1` **`1.19x`**.
+- **4-Way Paired Downstream Benchmarks:**
+
+| Checkpoint | ARC-Challenge (N=200) | MMLU (N=200) | GSM8K (N=64) | HumanEval (N=40) | Live KL (nats) | Min Layer Cos |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `Qwen/Qwen4-35B-A3B` (BF16) | 95.50% | 77.00% | 54.69% | 85.00% (34/40) | — | — |
+| **Selenite-Qwen4-35B-A3B-Facet** | **95.50%** | **75.50%** | **59.38%** | **90.00%** (36/40) | **0.016305** | **0.990605** |
+| `Qwen4-35B-A3B` Abliterated (BF16) | 94.00% | 79.50% | 68.75% | 92.50% (37/40) | — | — |
+| **Selenite-Qwen4-35B-A3B-Abliterated-Facet** | **94.00%** | **77.00%** | **67.19%** | **92.50%** (37/40) | **0.017623** | **0.991056** |
 
 ## Unified GLC-UNI1 Decode Runtime (C17, CUDA, HIP, and Eshkol)
 
@@ -60,6 +91,8 @@ The compressed PyTorch reference loader also ran the full model's text and minim
 
 | Path | Distribution | Purpose |
 |---|---|---|
+| [`georefine-runtime/`](georefine-runtime/) | `georefine-runtime` 0.1.0 | Unified zero-lock-in plugin & Metal/CUDA codec runtime (`E4M8` Clear + `BW16-Pack6` Facet) for stock vLLM, SGLang, `mlx-lm`, and `transformers` |
+| [`upstream/llama_cpp_e4m8_bw16/`](upstream/llama_cpp_e4m8_bw16/) | `llama.cpp` GGML patch kit | Native `GGML_TYPE_Q_E4M8` & `GGML_TYPE_Q_BW16_PACK6` CPU, CUDA, and Metal kernels for `llama.cpp`, Ollama, and LM Studio |
 | [`glc-uni-runtime/`](glc-uni-runtime/) | `glc_uni_core` / `glc_uni_cuda` | Standalone C17, CUDA, HIP, and Eshkol v1.4.0 decode runtime for `.glcu` (`GLC-UNI1`), `BW16`, `mixed128`, `GDN`, and compressed GLC KV-cache (`Facet` / `Focal` tiers) |
 | [`context-runtime/`](context-runtime/) | `georefine-context-fast-runtime` 0.1.1+cu129 | Linux CUDA Context codec v2 source and reproducible build (`Clear` tier) |
 | [`release/`](release/) | `glc-loader` 1.1.1 | Portable TBE1.x loader, CUDA FastSession, CPU reference, model tooling (`Qwen3.8-27B-GeoRefine-TBE`) |
