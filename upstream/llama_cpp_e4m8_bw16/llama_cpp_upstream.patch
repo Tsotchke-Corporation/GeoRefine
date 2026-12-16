@@ -1,0 +1,1897 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 5069c81..bdc4fe5 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -35,6 +35,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/hbm.h
+         ggml-cpu/quants.c
+         ggml-cpu/quants.h
++        ggml-cpu/ggml_e4m8_bw16.c
++        ggml-cpu/ggml_e4m8_bw16.h
+         ggml-cpu/traits.cpp
+         ggml-cpu/traits.h
+         ggml-cpu/amx/amx.cpp
+diff --git a/ggml/src/ggml-cpu/ggml_e4m8_bw16.c b/ggml/src/ggml-cpu/ggml_e4m8_bw16.c
+new file mode 100644
+index 0000000..ce66bb7
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ggml_e4m8_bw16.c
+@@ -0,0 +1,758 @@
++/*
++ * ggml_e4m8_bw16.c — C17 reference & CPU kernels for GGML_TYPE_BF16_E4M8 and GGML_TYPE_BW16_PACK6.
++ *
++ * Zero external dependencies beyond standard C17 headers.
++ * Strict-aliasing safe, little-endian bit-exact parity with Metal and CUDA backends.
++ */
++
++#include "ggml_e4m8_bw16.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++/* 32-entry RM(1,4) first-order Reed-Muller codeword masks */
++const uint16_t ggml_bw16_rm14_masks[32] = {
++    0x0000u, 0xAAAAu, 0xCCCCu, 0x6666u, 0xF0F0u, 0x5A5Au, 0x3C3Cu, 0x9696u,
++    0xFF00u, 0x55AAu, 0x33CCu, 0x9966u, 0x0FF0u, 0xA55Au, 0xC33Cu, 0x6996u,
++    0xFFFFu, 0x5555u, 0x3333u, 0x9999u, 0x0F0Fu, 0xA5A5u, 0xC3C3u, 0x6969u,
++    0x00FFu, 0xAA55u, 0xCC33u, 0x6699u, 0xF00Fu, 0x5AA5u, 0x3CC3u, 0x9669u,
++};
++
++/* 64-element sequency permutation: bitrev6(j ^ (j >> 1)) */
++const uint8_t ggml_fwht64_sequency_perm[64] = {
++     0u, 32u, 48u, 16u, 24u, 56u, 40u,  8u, 12u, 44u, 60u, 28u, 20u, 52u, 36u,  4u,
++     6u, 38u, 54u, 22u, 30u, 62u, 46u, 14u, 10u, 42u, 58u, 26u, 18u, 50u, 34u,  2u,
++     3u, 35u, 51u, 19u, 27u, 59u, 43u, 11u, 15u, 47u, 63u, 31u, 23u, 55u, 39u,  7u,
++     5u, 37u, 53u, 21u, 29u, 61u, 45u, 13u,  9u, 41u, 57u, 25u, 17u, 49u, 33u,  1u,
++};
++
++static inline float ggml_u32_as_f32(uint32_t u) {
++    float f;
++    memcpy(&f, &u, sizeof(f));
++    return f;
++}
++
++static inline float ggml_bf16_u16_to_f32(uint16_t b) {
++    return ggml_u32_as_f32(((uint32_t)b) << 16);
++}
++
++/* =========================================================================
++ * GGML_TYPE_BF16_E4M8 (Bit-Exact Clear)
++ * ========================================================================= */
++
++static void e4m8_build_top15_lut(
++    const uint16_t *w_bf16,
++    size_t          n_elem,
++    uint32_t        lut_out[16],
++    uint8_t         inv_out[256],
++    uint32_t       *n_escapes_out)
++{
++    uint64_t counts[256];
++    memset(counts, 0, sizeof(counts));
++
++    for (size_t i = 0; i < n_elem; ++i) {
++        uint8_t exp = (uint8_t)((w_bf16[i] >> 7) & 0xFFu);
++        counts[exp] += 1u;
++    }
++
++    uint8_t used[256];
++    memset(used, 0, sizeof(used));
++    memset(inv_out, 0, 256);
++    lut_out[0] = 0u;
++
++    uint64_t covered = 0u;
++    for (uint32_t slot = 1u; slot < 16u; ++slot) {
++        int      best_e = -1;
++        uint64_t best_c = 0u;
++        for (int e = 0; e < 256; ++e) {
++            if (!used[e] && (best_e < 0 || counts[e] > best_c)) {
++                best_e = e;
++                best_c = counts[e];
++            }
++        }
++        if (best_e < 0) {
++            lut_out[slot] = 0u;
++            continue;
++        }
++        used[best_e]    = 1u;
++        lut_out[slot]   = ((uint32_t)best_e) << 23;
++        inv_out[best_e] = (uint8_t)slot;
++        covered        += best_c;
++    }
++
++    if (n_escapes_out != NULL) {
++        uint64_t esc = (uint64_t)n_elem - covered;
++        *n_escapes_out = (esc > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)esc;
++    }
++}
++
++uint32_t ggml_bf16_e4m8_count_escapes(
++    const uint16_t *w_bf16,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    uint32_t        lut_out[16])
++{
++    if (w_bf16 == NULL || lut_out == NULL || n_rows == 0u || n_cols == 0u || (n_cols % QK_BF16_E4M8) != 0u) {
++        return UINT32_MAX;
++    }
++    uint8_t  inv[256];
++    uint32_t n_esc = 0u;
++    e4m8_build_top15_lut(w_bf16, (size_t)n_rows * (size_t)n_cols, lut_out, inv, &n_esc);
++    return n_esc;
++}
++
++int ggml_bf16_e4m8_pack(
++    const uint16_t  *w_bf16,
++    uint32_t         n_rows,
++    uint32_t         n_cols,
++    block_bf16_e4m8 *blocks_out,
++    uint32_t         lut_out[16],
++    uint32_t        *row_ptr_out,
++    uint16_t        *esc_col_out,
++    uint16_t        *esc_val_out,
++    uint32_t         esc_cap,
++    uint32_t        *n_escapes_out)
++{
++    if (w_bf16 == NULL || blocks_out == NULL || lut_out == NULL || row_ptr_out == NULL ||
++        n_rows == 0u || n_cols == 0u || (n_cols % QK_BF16_E4M8) != 0u || n_cols > 65536u) {
++        return -1;
++    }
++
++    uint8_t  inv[256];
++    uint32_t n_esc_expected = 0u;
++    e4m8_build_top15_lut(w_bf16, (size_t)n_rows * (size_t)n_cols, lut_out, inv, &n_esc_expected);
++
++    if (n_esc_expected > 0u && (esc_col_out == NULL || esc_val_out == NULL || esc_cap < n_esc_expected)) {
++        if (n_escapes_out != NULL) {
++            *n_escapes_out = n_esc_expected;
++        }
++        return -2;
++    }
++
++    const uint32_t n_blk = n_cols / QK_BF16_E4M8;
++    uint32_t       esc_cursor = 0u;
++    row_ptr_out[0] = 0u;
++
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const uint16_t  *w_row = w_bf16 + (size_t)r * (size_t)n_cols;
++        block_bf16_e4m8 *b_row = blocks_out + (size_t)r * (size_t)n_blk;
++
++        for (uint32_t blk = 0u; blk < n_blk; ++blk) {
++            block_bf16_e4m8 *bp = &b_row[blk];
++            const uint32_t   col_base = blk * QK_BF16_E4M8;
++
++            /* 32 lanes x 8 weights = 256 weights per block */
++            for (uint32_t lane = 0u; lane < 32u; ++lane) {
++                const uint32_t c0 = col_base + lane * 8u;
++                uint32_t       s0 = 0u;
++                uint32_t       s1 = 0u;
++                uint32_t       nb = 0u;
++
++                for (uint32_t j = 0u; j < 8u; ++j) {
++                    const uint32_t col = c0 + j;
++                    const uint16_t w   = w_row[col];
++                    const uint8_t  exp = (uint8_t)((w >> 7) & 0xFFu);
++                    const uint8_t  code = inv[exp];
++                    uint8_t        smb_byte;
++
++                    if (code == 0u) {
++                        smb_byte = 0u;
++                        esc_col_out[esc_cursor] = (uint16_t)col;
++                        esc_val_out[esc_cursor] = w;
++                        esc_cursor += 1u;
++                    } else {
++                        smb_byte = (uint8_t)(((w >> 8) & 0x80u) | (w & 0x7Fu));
++                    }
++
++                    if (j < 4u) {
++                        s0 |= ((uint32_t)smb_byte) << (j * 8u);
++                    } else {
++                        s1 |= ((uint32_t)smb_byte) << ((j - 4u) * 8u);
++                    }
++                    nb |= ((uint32_t)(code & 0x0Fu)) << (j * 4u);
++                }
++
++                bp->smb[lane * 2u + 0u] = s0;
++                bp->smb[lane * 2u + 1u] = s1;
++                bp->nib[lane]           = nb;
++            }
++        }
++        row_ptr_out[r + 1u] = esc_cursor;
++    }
++
++    if (n_escapes_out != NULL) {
++        *n_escapes_out = esc_cursor;
++    }
++    return 0;
++}
++
++int ggml_bf16_e4m8_dequant_u16(
++    const block_bf16_e4m8 *blocks,
++    const uint32_t         lut[16],
++    const uint32_t        *row_ptr,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    uint32_t               n_rows,
++    uint32_t               n_cols,
++    uint16_t              *out_bf16)
++{
++    if (blocks == NULL || lut == NULL || out_bf16 == NULL ||
++        n_rows == 0u || n_cols == 0u || (n_cols % QK_BF16_E4M8) != 0u) {
++        return -1;
++    }
++
++    uint16_t elut16[16];
++    for (uint32_t i = 0u; i < 16u; ++i) {
++        elut16[i] = (uint16_t)(lut[i] >> 16); /* exponent in BF16 bits [14:7] */
++    }
++
++    const uint32_t n_blk = n_cols / QK_BF16_E4M8;
++
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const block_bf16_e4m8 *b_row = blocks + (size_t)r * (size_t)n_blk;
++        uint16_t              *dst   = out_bf16 + (size_t)r * (size_t)n_cols;
++
++        for (uint32_t blk = 0u; blk < n_blk; ++blk) {
++            const block_bf16_e4m8 *bp = &b_row[blk];
++            const uint32_t         col_base = blk * QK_BF16_E4M8;
++
++            for (uint32_t lane = 0u; lane < 32u; ++lane) {
++                const uint32_t s0 = bp->smb[lane * 2u + 0u];
++                const uint32_t s1 = bp->smb[lane * 2u + 1u];
++                const uint32_t nb = bp->nib[lane];
++                const uint32_t c0 = col_base + lane * 8u;
++
++                dst[c0 + 0u] = (uint16_t)(((s0 & 0x00000080u) <<  8) | elut16[(nb >>  0) & 0xFu] | ((s0 >>  0) & 0x7Fu));
++                dst[c0 + 1u] = (uint16_t)(((s0 & 0x00008000u)      ) | elut16[(nb >>  4) & 0xFu] | ((s0 >>  8) & 0x7Fu));
++                dst[c0 + 2u] = (uint16_t)(((s0 & 0x00800000u) >>  8) | elut16[(nb >>  8) & 0xFu] | ((s0 >> 16) & 0x7Fu));
++                dst[c0 + 3u] = (uint16_t)(((s0 & 0x80000000u) >> 16) | elut16[(nb >> 12) & 0xFu] | ((s0 >> 24) & 0x7Fu));
++                dst[c0 + 4u] = (uint16_t)(((s1 & 0x00000080u) <<  8) | elut16[(nb >> 16) & 0xFu] | ((s1 >>  0) & 0x7Fu));
++                dst[c0 + 5u] = (uint16_t)(((s1 & 0x00008000u)      ) | elut16[(nb >> 20) & 0xFu] | ((s1 >>  8) & 0x7Fu));
++                dst[c0 + 6u] = (uint16_t)(((s1 & 0x00800000u) >>  8) | elut16[(nb >> 24) & 0xFu] | ((s1 >> 16) & 0x7Fu));
++                dst[c0 + 7u] = (uint16_t)(((s1 & 0x80000000u) >> 16) | elut16[(nb >> 28) & 0xFu] | ((s1 >> 24) & 0x7Fu));
++            }
++        }
++
++        if (row_ptr != NULL && esc_col != NULL && esc_val != NULL) {
++            const uint32_t ea = row_ptr[r];
++            const uint32_t eb = row_ptr[r + 1u];
++            for (uint32_t ei = ea; ei < eb; ++ei) {
++                dst[esc_col[ei]] = esc_val[ei];
++            }
++        }
++    }
++
++    return 0;
++}
++
++int ggml_bf16_e4m8_dequant_f32(
++    const block_bf16_e4m8 *blocks,
++    const uint32_t         lut[16],
++    const uint32_t        *row_ptr,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    uint32_t               n_rows,
++    uint32_t               n_cols,
++    float                 *out_f32)
++{
++    if (blocks == NULL || lut == NULL || out_f32 == NULL ||
++        n_rows == 0u || n_cols == 0u || (n_cols % QK_BF16_E4M8) != 0u) {
++        return -1;
++    }
++
++    const uint32_t n_blk = n_cols / QK_BF16_E4M8;
++
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const block_bf16_e4m8 *b_row = blocks + (size_t)r * (size_t)n_blk;
++        float                 *dst   = out_f32 + (size_t)r * (size_t)n_cols;
++
++        for (uint32_t blk = 0u; blk < n_blk; ++blk) {
++            const block_bf16_e4m8 *bp = &b_row[blk];
++            const uint32_t         col_base = blk * QK_BF16_E4M8;
++
++            for (uint32_t lane = 0u; lane < 32u; ++lane) {
++                const uint32_t s0 = bp->smb[lane * 2u + 0u];
++                const uint32_t s1 = bp->smb[lane * 2u + 1u];
++                const uint32_t nb = bp->nib[lane];
++                const uint32_t c0 = col_base + lane * 8u;
++
++                dst[c0 + 0u] = ggml_u32_as_f32(((s0 & 0x00000080u) << 24) | lut[(nb >>  0) & 0xFu] | ((s0 & 0x0000007Fu) << 16));
++                dst[c0 + 1u] = ggml_u32_as_f32(((s0 & 0x00008000u) << 16) | lut[(nb >>  4) & 0xFu] | ((s0 & 0x00007F00u) <<  8));
++                dst[c0 + 2u] = ggml_u32_as_f32(((s0 & 0x00800000u) <<  8) | lut[(nb >>  8) & 0xFu] | ((s0 & 0x007F0000u)      ));
++                dst[c0 + 3u] = ggml_u32_as_f32(((s0 & 0x80000000u)      ) | lut[(nb >> 12) & 0xFu] | ((s0 & 0x7F000000u) >>  8));
++                dst[c0 + 4u] = ggml_u32_as_f32(((s1 & 0x00000080u) << 24) | lut[(nb >> 16) & 0xFu] | ((s1 & 0x0000007Fu) << 16));
++                dst[c0 + 5u] = ggml_u32_as_f32(((s1 & 0x00008000u) << 16) | lut[(nb >> 20) & 0xFu] | ((s1 & 0x00007F00u) <<  8));
++                dst[c0 + 6u] = ggml_u32_as_f32(((s1 & 0x00800000u) <<  8) | lut[(nb >> 24) & 0xFu] | ((s1 & 0x007F0000u)      ));
++                dst[c0 + 7u] = ggml_u32_as_f32(((s1 & 0x80000000u)      ) | lut[(nb >> 28) & 0xFu] | ((s1 & 0x7F000000u) >>  8));
++            }
++        }
++
++        if (row_ptr != NULL && esc_col != NULL && esc_val != NULL) {
++            const uint32_t ea = row_ptr[r];
++            const uint32_t eb = row_ptr[r + 1u];
++            for (uint32_t ei = ea; ei < eb; ++ei) {
++                dst[esc_col[ei]] = ggml_bf16_u16_to_f32(esc_val[ei]);
++            }
++        }
++    }
++
++    return 0;
++}
++
++void ggml_vec_dot_bf16_e4m8_f32(
++    uint32_t               n_cols,
++    float                 *s,
++    const block_bf16_e4m8 *row_blocks,
++    const uint32_t         lut[16],
++    uint32_t               esc_begin,
++    uint32_t               esc_end,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    const float           *x)
++{
++    const uint32_t n_blk = n_cols / QK_BF16_E4M8;
++    float          acc0  = 0.0f;
++    float          acc1  = 0.0f;
++    float          acc2  = 0.0f;
++    float          acc3  = 0.0f;
++
++    for (uint32_t blk = 0u; blk < n_blk; ++blk) {
++        const block_bf16_e4m8 *bp = &row_blocks[blk];
++        const float           *xb = x + (size_t)blk * (size_t)QK_BF16_E4M8;
++
++        for (uint32_t lane = 0u; lane < 32u; ++lane) {
++            const uint32_t s0 = bp->smb[lane * 2u + 0u];
++            const uint32_t s1 = bp->smb[lane * 2u + 1u];
++            const uint32_t nb = bp->nib[lane];
++            const float   *xl = xb + lane * 8u;
++
++            const float fw0 = ggml_u32_as_f32(((s0 & 0x00000080u) << 24) | lut[(nb >>  0) & 0xFu] | ((s0 & 0x0000007Fu) << 16));
++            const float fw1 = ggml_u32_as_f32(((s0 & 0x00008000u) << 16) | lut[(nb >>  4) & 0xFu] | ((s0 & 0x00007F00u) <<  8));
++            const float fw2 = ggml_u32_as_f32(((s0 & 0x00800000u) <<  8) | lut[(nb >>  8) & 0xFu] | ((s0 & 0x007F0000u)      ));
++            const float fw3 = ggml_u32_as_f32(((s0 & 0x80000000u)      ) | lut[(nb >> 12) & 0xFu] | ((s0 & 0x7F000000u) >>  8));
++            const float fw4 = ggml_u32_as_f32(((s1 & 0x00000080u) << 24) | lut[(nb >> 16) & 0xFu] | ((s1 & 0x0000007Fu) << 16));
++            const float fw5 = ggml_u32_as_f32(((s1 & 0x00008000u) << 16) | lut[(nb >> 20) & 0xFu] | ((s1 & 0x00007F00u) <<  8));
++            const float fw6 = ggml_u32_as_f32(((s1 & 0x00800000u) <<  8) | lut[(nb >> 24) & 0xFu] | ((s1 & 0x007F0000u)      ));
++            const float fw7 = ggml_u32_as_f32(((s1 & 0x80000000u)      ) | lut[(nb >> 28) & 0xFu] | ((s1 & 0x7F000000u) >>  8));
++
++            acc0 += fw0 * xl[0] + fw4 * xl[4];
++            acc1 += fw1 * xl[1] + fw5 * xl[5];
++            acc2 += fw2 * xl[2] + fw6 * xl[6];
++            acc3 += fw3 * xl[3] + fw7 * xl[7];
++        }
++    }
++
++    float sum = (acc0 + acc1) + (acc2 + acc3);
++
++    if (esc_col != NULL && esc_val != NULL) {
++        for (uint32_t ei = esc_begin; ei < esc_end; ++ei) {
++            sum += ggml_bf16_u16_to_f32(esc_val[ei]) * x[esc_col[ei]];
++        }
++    }
++
++    *s = sum;
++}
++
++int ggml_mul_mv_bf16_e4m8_f32(
++    const block_bf16_e4m8 *blocks,
++    const uint32_t         lut[16],
++    const uint32_t        *row_ptr,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    uint32_t               n_rows,
++    uint32_t               n_cols,
++    const float           *x,
++    float                 *y)
++{
++    if (blocks == NULL || lut == NULL || x == NULL || y == NULL ||
++        n_rows == 0u || n_cols == 0u || (n_cols % QK_BF16_E4M8) != 0u) {
++        return -1;
++    }
++
++    const uint32_t n_blk = n_cols / QK_BF16_E4M8;
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const uint32_t ea = (row_ptr != NULL) ? row_ptr[r] : 0u;
++        const uint32_t eb = (row_ptr != NULL) ? row_ptr[r + 1u] : 0u;
++        ggml_vec_dot_bf16_e4m8_f32(
++            n_cols,
++            &y[r],
++            blocks + (size_t)r * (size_t)n_blk,
++            lut,
++            ea,
++            eb,
++            esc_col,
++            esc_val,
++            x);
++    }
++    return 0;
++}
++
++/* =========================================================================
++ * GGML_TYPE_BW16_PACK6 (Certified Lossless Facet)
++ * ========================================================================= */
++
++uint32_t ggml_bw16_pack6_count_escapes(
++    const int8_t *z_codes,
++    uint32_t      n_rows,
++    uint32_t      n_cols)
++{
++    if (z_codes == NULL || n_rows == 0u || n_cols == 0u || (n_cols % QK_BW16_PACK6) != 0u) {
++        return UINT32_MAX;
++    }
++    const size_t n_elem = (size_t)n_rows * (size_t)n_cols;
++    uint64_t     cnt    = 0u;
++    for (size_t i = 0; i < n_elem; ++i) {
++        if (z_codes[i] < -31 || z_codes[i] > 31) {
++            cnt += 1u;
++        }
++    }
++    return (cnt > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)cnt;
++}
++
++int ggml_bw16_pack6_pack(
++    const int8_t *z_codes,
++    uint32_t      n_rows,
++    uint32_t      n_cols,
++    uint32_t     *p0_out,
++    uint32_t     *p1_out,
++    uint32_t     *p2_out,
++    uint32_t     *esc_row_ptr_out,
++    uint16_t     *esc_col_out,
++    int8_t       *esc_z_out,
++    uint32_t      esc_cap,
++    uint32_t     *n_escapes_out)
++{
++    if (z_codes == NULL || p0_out == NULL || p1_out == NULL || p2_out == NULL ||
++        esc_row_ptr_out == NULL || n_rows == 0u || n_cols == 0u ||
++        (n_cols % QK_BW16_PACK6) != 0u || n_cols > 65536u) {
++        return -1;
++    }
++
++    const uint32_t n_esc_expected = ggml_bw16_pack6_count_escapes(z_codes, n_rows, n_cols);
++    if (n_esc_expected > 0u && (esc_col_out == NULL || esc_z_out == NULL || esc_cap < n_esc_expected)) {
++        if (n_escapes_out != NULL) {
++            *n_escapes_out = n_esc_expected;
++        }
++        return -2;
++    }
++
++    const uint32_t n_sb = n_cols / QK_BW16_SUBBLOCK;
++    uint32_t       esc_cursor = 0u;
++    esc_row_ptr_out[0] = 0u;
++
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const int8_t *z_row = z_codes + (size_t)r * (size_t)n_cols;
++        const size_t  sb_row = (size_t)r * (size_t)n_sb;
++
++        for (uint32_t sb = 0u; sb < n_sb; ++sb) {
++            const uint32_t col0 = sb * 16u;
++            uint32_t       q[16];
++
++            for (uint32_t j = 0u; j < 16u; ++j) {
++                const int8_t zv = z_row[col0 + j];
++                if (zv < -31 || zv > 31) {
++                    q[j] = 32u; /* dense slot = 0 */
++                    esc_col_out[esc_cursor] = (uint16_t)(col0 + j);
++                    esc_z_out[esc_cursor]   = zv;
++                    esc_cursor += 1u;
++                } else {
++                    q[j] = (uint32_t)((int32_t)zv + 32);
++                }
++            }
++
++            p0_out[sb_row + sb] =
++                q[0] | (q[1] << 6) | (q[2] << 12) | (q[3] << 18) | (q[4] << 24) | ((q[5] & 3u) << 30);
++            p1_out[sb_row + sb] =
++                (q[5] >> 2) | (q[6] << 4) | (q[7] << 10) | (q[8] << 16) | (q[9] << 22) | ((q[10] & 15u) << 28);
++            p2_out[sb_row + sb] =
++                (q[10] >> 4) | (q[11] << 2) | (q[12] << 8) | (q[13] << 14) | (q[14] << 20) | (q[15] << 26);
++        }
++        esc_row_ptr_out[r + 1u] = esc_cursor;
++    }
++
++    if (n_escapes_out != NULL) {
++        *n_escapes_out = esc_cursor;
++    }
++    return 0;
++}
++
++static inline void bw16_unpack16_z(uint32_t w0, uint32_t w1, uint32_t w2, int8_t z_out[16]) {
++    z_out[0]  = (int8_t)((int32_t)( w0        & 0x3Fu) - 32);
++    z_out[1]  = (int8_t)((int32_t)((w0 >>  6) & 0x3Fu) - 32);
++    z_out[2]  = (int8_t)((int32_t)((w0 >> 12) & 0x3Fu) - 32);
++    z_out[3]  = (int8_t)((int32_t)((w0 >> 18) & 0x3Fu) - 32);
++    z_out[4]  = (int8_t)((int32_t)((w0 >> 24) & 0x3Fu) - 32);
++    z_out[5]  = (int8_t)((int32_t)(((w0 >> 30) & 0x03u) | ((w1 & 0x0Fu) << 2)) - 32);
++    z_out[6]  = (int8_t)((int32_t)((w1 >>  4) & 0x3Fu) - 32);
++    z_out[7]  = (int8_t)((int32_t)((w1 >> 10) & 0x3Fu) - 32);
++    z_out[8]  = (int8_t)((int32_t)((w1 >> 16) & 0x3Fu) - 32);
++    z_out[9]  = (int8_t)((int32_t)((w1 >> 22) & 0x3Fu) - 32);
++    z_out[10] = (int8_t)((int32_t)(((w1 >> 28) & 0x0Fu) | ((w2 & 0x03u) << 4)) - 32);
++    z_out[11] = (int8_t)((int32_t)((w2 >>  2) & 0x3Fu) - 32);
++    z_out[12] = (int8_t)((int32_t)((w2 >>  8) & 0x3Fu) - 32);
++    z_out[13] = (int8_t)((int32_t)((w2 >> 14) & 0x3Fu) - 32);
++    z_out[14] = (int8_t)((int32_t)((w2 >> 20) & 0x3Fu) - 32);
++    z_out[15] = (int8_t)((int32_t)((w2 >> 26) & 0x3Fu) - 32);
++}
++
++int ggml_bw16_pack6_unpack_z(
++    const uint32_t *p0,
++    const uint32_t *p1,
++    const uint32_t *p2,
++    const uint32_t *esc_row_ptr,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    int8_t         *z_out)
++{
++    if (p0 == NULL || p1 == NULL || p2 == NULL || z_out == NULL ||
++        n_rows == 0u || n_cols == 0u || (n_cols % QK_BW16_PACK6) != 0u) {
++        return -1;
++    }
++
++    const uint32_t n_sb = n_cols / QK_BW16_SUBBLOCK;
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const size_t sb_row = (size_t)r * (size_t)n_sb;
++        int8_t      *dst    = z_out + (size_t)r * (size_t)n_cols;
++
++        for (uint32_t sb = 0u; sb < n_sb; ++sb) {
++            bw16_unpack16_z(p0[sb_row + sb], p1[sb_row + sb], p2[sb_row + sb], dst + sb * 16u);
++        }
++
++        if (esc_row_ptr != NULL && esc_col != NULL && esc_z != NULL) {
++            const uint32_t ea = esc_row_ptr[r];
++            const uint32_t eb = esc_row_ptr[r + 1u];
++            for (uint32_t ei = ea; ei < eb; ++ei) {
++                dst[esc_col[ei]] = esc_z[ei];
++            }
++        }
++    }
++    return 0;
++}
++
++int ggml_bw16_pack6_dequant_f32(
++    const uint32_t *p0,
++    const uint32_t *p1,
++    const uint32_t *p2,
++    const uint8_t  *cid,
++    const float    *scales,
++    float           delta,
++    const uint32_t *esc_row_ptr,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    float          *out_f32)
++{
++    if (p0 == NULL || p1 == NULL || p2 == NULL || cid == NULL || out_f32 == NULL ||
++        n_rows == 0u || n_cols == 0u || (n_cols % QK_BW16_PACK6) != 0u) {
++        return -1;
++    }
++
++    const uint32_t n_grp = n_cols / QK_BW16_PACK6;
++    const uint32_t n_sb  = n_cols / QK_BW16_SUBBLOCK;
++
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const size_t sb_row  = (size_t)r * (size_t)n_sb;
++        const size_t grp_row = (size_t)r * (size_t)n_grp;
++        float       *dst     = out_f32 + (size_t)r * (size_t)n_cols;
++
++        for (uint32_t g = 0u; g < n_grp; ++g) {
++            const float gs = ((scales != NULL) ? scales[grp_row + g] : 1.0f) * delta;
++            for (uint32_t k = 0u; k < 4u; ++k) {
++                const uint32_t sb   = g * 4u + k;
++                const uint16_t mask = ggml_bw16_rm14_masks[cid[sb_row + sb] & 31u];
++                int8_t         zv[16];
++                bw16_unpack16_z(p0[sb_row + sb], p1[sb_row + sb], p2[sb_row + sb], zv);
++
++                const uint32_t col0 = sb * 16u;
++                for (uint32_t j = 0u; j < 16u; ++j) {
++                    const float parity = (float)((mask >> j) & 1u);
++                    dst[col0 + j] = (2.0f * (float)zv[j] + parity) * gs;
++                }
++            }
++        }
++
++        if (esc_row_ptr != NULL && esc_col != NULL && esc_z != NULL) {
++            const uint32_t ea = esc_row_ptr[r];
++            const uint32_t eb = esc_row_ptr[r + 1u];
++            for (uint32_t ei = ea; ei < eb; ++ei) {
++                const uint32_t col = esc_col[ei];
++                const uint32_t g   = col >> 6;
++                const float    gs  = ((scales != NULL) ? scales[grp_row + g] : 1.0f) * delta;
++                /* Dense slot had z = 0, so dst[col] already holds parity * gs. */
++                dst[col] += (2.0f * (float)esc_z[ei]) * gs;
++            }
++        }
++    }
++
++    return 0;
++}
++
++int ggml_fwht64_f32(
++    const float *x,
++    float       *y,
++    uint32_t     n,
++    int          is_sequency_t)
++{
++    if (x == NULL || y == NULL || n == 0u || (n % 64u) != 0u) {
++        return -1;
++    }
++
++    const uint32_t n_blk = n / 64u;
++    for (uint32_t b = 0u; b < n_blk; ++b) {
++        const float *src = x + (size_t)b * 64u;
++        float       *dst = y + (size_t)b * 64u;
++        float        v[64];
++
++        if (is_sequency_t) {
++            for (uint32_t k = 0u; k < 64u; ++k) {
++                v[ggml_fwht64_sequency_perm[k]] = src[k];
++            }
++        } else {
++            memcpy(v, src, sizeof(v));
++        }
++
++        /* 6-stage radix-2 Walsh-Hadamard butterfly */
++        for (uint32_t len = 1u; len < 64u; len <<= 1) {
++            const uint32_t step = len << 1;
++            for (uint32_t i = 0u; i < 64u; i += step) {
++                for (uint32_t j = 0u; j < len; ++j) {
++                    const float a = v[i + j];
++                    const float c = v[i + j + len];
++                    v[i + j]       = a + c;
++                    v[i + j + len] = a - c;
++                }
++            }
++        }
++
++        for (uint32_t k = 0u; k < 64u; ++k) {
++            dst[k] = v[k] * 0.125f;
++        }
++    }
++    return 0;
++}
++
++void ggml_vec_dot_bw16_pack6_f32(
++    uint32_t        n_cols,
++    float          *s,
++    const uint32_t *row_p0,
++    const uint32_t *row_p1,
++    const uint32_t *row_p2,
++    const uint8_t  *row_cid,
++    const float    *row_scales,
++    float           delta,
++    uint32_t        esc_begin,
++    uint32_t        esc_end,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    const float    *x)
++{
++    const uint32_t n_grp = n_cols / QK_BW16_PACK6;
++    float          total = 0.0f;
++
++    for (uint32_t g = 0u; g < n_grp; ++g) {
++        const float gs = ((row_scales != NULL) ? row_scales[g] : 1.0f) * delta;
++        float       g_acc = 0.0f;
++
++        for (uint32_t k = 0u; k < 4u; ++k) {
++            const uint32_t sb   = g * 4u + k;
++            const uint16_t mask = ggml_bw16_rm14_masks[row_cid[sb] & 31u];
++            const float   *xs   = x + (size_t)sb * 16u;
++            int8_t         zv[16];
++            bw16_unpack16_z(row_p0[sb], row_p1[sb], row_p2[sb], zv);
++
++            float sb_acc = 0.0f;
++            for (uint32_t j = 0u; j < 16u; ++j) {
++                const float parity = (float)((mask >> j) & 1u);
++                sb_acc += (2.0f * (float)zv[j] + parity) * xs[j];
++            }
++            g_acc += sb_acc;
++        }
++        total += g_acc * gs;
++    }
++
++    if (esc_col != NULL && esc_z != NULL) {
++        for (uint32_t ei = esc_begin; ei < esc_end; ++ei) {
++            const uint32_t col = esc_col[ei];
++            const uint32_t g   = col >> 6;
++            const float    gs  = ((row_scales != NULL) ? row_scales[g] : 1.0f) * delta;
++            total += (2.0f * (float)esc_z[ei]) * gs * x[col];
++        }
++    }
++
++    *s = total;
++}
++
++int ggml_mul_mv_bw16_pack6_f32(
++    const uint32_t *p0,
++    const uint32_t *p1,
++    const uint32_t *p2,
++    const uint8_t  *cid,
++    const float    *scales,
++    float           delta,
++    const uint32_t *esc_row_ptr,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    const float    *x,
++    float          *y,
++    int             apply_fwht64,
++    int             is_sequency_t)
++{
++    if (p0 == NULL || p1 == NULL || p2 == NULL || cid == NULL || x == NULL || y == NULL ||
++        n_rows == 0u || n_cols == 0u || (n_cols % QK_BW16_PACK6) != 0u) {
++        return -1;
++    }
++
++    float        stack_buf[8192];
++    float       *heap_buf = NULL;
++    const float *x_eff    = x;
++
++    if (apply_fwht64) {
++        float *x_rot = stack_buf;
++        if (n_cols > (uint32_t)(sizeof(stack_buf) / sizeof(stack_buf[0]))) {
++            heap_buf = (float *)malloc((size_t)n_cols * sizeof(float));
++            if (heap_buf == NULL) {
++                return -3;
++            }
++            x_rot = heap_buf;
++        }
++        int rc = ggml_fwht64_f32(x, x_rot, n_cols, is_sequency_t);
++        if (rc != 0) {
++            free(heap_buf);
++            return rc;
++        }
++        x_eff = x_rot;
++    }
++
++    const uint32_t n_sb  = n_cols / QK_BW16_SUBBLOCK;
++    const uint32_t n_grp = n_cols / QK_BW16_PACK6;
++
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        const size_t   sb_off  = (size_t)r * (size_t)n_sb;
++        const size_t   grp_off = (size_t)r * (size_t)n_grp;
++        const uint32_t ea      = (esc_row_ptr != NULL) ? esc_row_ptr[r] : 0u;
++        const uint32_t eb      = (esc_row_ptr != NULL) ? esc_row_ptr[r + 1u] : 0u;
++
++        ggml_vec_dot_bw16_pack6_f32(
++            n_cols,
++            &y[r],
++            p0 + sb_off,
++            p1 + sb_off,
++            p2 + sb_off,
++            cid + sb_off,
++            (scales != NULL) ? (scales + grp_off) : NULL,
++            delta,
++            ea,
++            eb,
++            esc_col,
++            esc_z,
++            x_eff);
++    }
++
++    free(heap_buf);
++    return 0;
++}
+diff --git a/ggml/src/ggml-cpu/ggml_e4m8_bw16.h b/ggml/src/ggml-cpu/ggml_e4m8_bw16.h
+new file mode 100644
+index 0000000..1ee38d1
+--- /dev/null
++++ b/ggml/src/ggml-cpu/ggml_e4m8_bw16.h
+@@ -0,0 +1,296 @@
++/*
++ * ggml_e4m8_bw16.h — Upstream GGML/llama.cpp codec definitions for:
++ *   - GGML_TYPE_BF16_E4M8  (Bit-Exact Clear: 12.01 bpw, 0 bit flips vs BF16)
++ *   - GGML_TYPE_BW16_PACK6 (Certified Lossless Facet: Barnes-Wall Lambda_16 6-bit SoA + CSR escapes + FWHT-64)
++ *
++ * Designed as a self-contained C17 reference & drop-in PR kit for ggml.h / ggml-quants.c.
++ */
++
++#ifndef GGML_E4M8_BW16_H
++#define GGML_E4M8_BW16_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* -------------------------------------------------------------------------
++ * GGML type IDs & block constants (proposed upstream enum ggml_type slots)
++ * ------------------------------------------------------------------------- */
++#define GGML_TYPE_BF16_E4M8_ID   40
++#define GGML_TYPE_BW16_PACK6_ID  41
++
++#define QK_BF16_E4M8             256u  /* weights per E4M8 SoA block */
++#define QK_BW16_PACK6            64u   /* weights per BW16 GSR-64 scale group */
++#define QK_BW16_SUBBLOCK         16u   /* weights per Barnes-Wall Lambda_16 sub-block */
++
++/* 32-entry first-order Reed-Muller RM(1,4) parity masks for Lambda_16 */
++extern const uint16_t ggml_bw16_rm14_masks[32];
++
++/* 64-element sequency permutation (Gray-code + 6-bit bit-reversal) for BiIP H_ip */
++extern const uint8_t ggml_fwht64_sequency_perm[64];
++
++/* -------------------------------------------------------------------------
++ * Block & Matrix Layouts
++ * ------------------------------------------------------------------------- */
++
++/*
++ * One 256-weight bit-exact BF16 E4M8 SoA block (96 x uint32_t = 384 bytes = 12.0 bpw):
++ *   - smb[64]: 256 bytes of [sign (bit 7) | mantissa (bits 6..0)] packed 4 per uint32_t.
++ *              Escaped entries (exponent not in top-15 LUT) store smb = 0.
++ *   - nib[32]: 128 bytes of 4-bit exponent LUT codes packed 8 per uint32_t (even in low nibble).
++ *              Code 0 denotes a CSR escape; codes 1..15 index lut[1..15].
++ */
++typedef struct {
++    uint32_t smb[64];
++    uint32_t nib[32];
++} block_bf16_e4m8;
++
++/*
++ * One 64-weight (4 x Lambda_16) BW16-Pack6 group in AoS block form for GGML block tables.
++ * In GPU/SoA execution, p0/p1/p2/cid/scales are stored in coalesced structure-of-arrays.
++ */
++typedef struct {
++    uint32_t p0[4];
++    uint32_t p1[4];
++    uint32_t p2[4];
++    uint8_t  cid[4];
++    float    scale;
++} block_bw16_pack6;
++
++/* Host/device descriptor for a 2D (n_rows, n_cols) BF16 E4M8 matrix */
++typedef struct {
++    uint32_t         n_rows;
++    uint32_t         n_cols;     /* must be divisible by QK_BF16_E4M8 (256) */
++    uint32_t         lut[16];    /* lut[0] = 0; lut[1..15] = top15_exp << 23 */
++    block_bf16_e4m8 *blocks;     /* [n_rows * (n_cols / 256)] */
++    uint32_t        *row_ptr;    /* [n_rows + 1] CSR escape offsets */
++    uint16_t        *esc_col;    /* [n_escapes] column indices */
++    uint16_t        *esc_val;    /* [n_escapes] exact raw BF16 uint16 values */
++    uint32_t         n_escapes;
++} ggml_bf16_e4m8_matrix;
++
++/* Host/device descriptor for a 2D (n_rows, n_cols) BW16-Pack6 matrix */
++typedef struct {
++    uint32_t  n_rows;
++    uint32_t  n_cols;            /* must be divisible by QK_BW16_PACK6 (64) */
++    uint32_t *p0;                /* [n_rows * (n_cols / 16)] */
++    uint32_t *p1;                /* [n_rows * (n_cols / 16)] */
++    uint32_t *p2;                /* [n_rows * (n_cols / 16)] */
++    uint8_t  *cid;               /* [n_rows * (n_cols / 16)] values in 0..31 */
++    float    *scales;            /* [n_rows * (n_cols / 64)] per-group scale (nullable -> 1.0f) */
++    float     delta;             /* global lattice step (delta / COVOL in BiIP mode) */
++    uint32_t *esc_row_ptr;       /* [n_rows + 1] CSR escape offsets (nullable if n_escapes == 0) */
++    uint16_t *esc_col;           /* [n_escapes] column indices */
++    int8_t   *esc_z;             /* [n_escapes] exact signed z_code where |z| > 31 */
++    uint32_t  n_escapes;
++    int       apply_fwht64;      /* 0 = rotated space, 1 = apply FWHT-64 to input x */
++    int       is_sequency_t;     /* 0 = Sylvester H_64, 1 = BiIP sequency H_ip^T */
++} ggml_bw16_pack6_matrix;
++
++/* -------------------------------------------------------------------------
++ * GGML_TYPE_BF16_E4M8 API (Bit-Exact Clear)
++ * ------------------------------------------------------------------------- */
++
++/*
++ * Analyze w_bf16[n_rows, n_cols], build the top-15 exponent LUT (lut_out[0]=0,
++ * lut_out[1..15]=exp<<23), and return the exact number of CSR escapes required.
++ * Returns UINT32_MAX on invalid arguments.
++ */
++uint32_t ggml_bf16_e4m8_count_escapes(
++    const uint16_t *w_bf16,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    uint32_t        lut_out[16]);
++
++/*
++ * Pack w_bf16[n_rows, n_cols] into bit-exact E4M8 blocks + LUT + CSR escape table.
++ * Returns 0 on success, negative error code on failure.
++ */
++int ggml_bf16_e4m8_pack(
++    const uint16_t  *w_bf16,
++    uint32_t         n_rows,
++    uint32_t         n_cols,
++    block_bf16_e4m8 *blocks_out,
++    uint32_t         lut_out[16],
++    uint32_t        *row_ptr_out,
++    uint16_t        *esc_col_out,
++    uint16_t        *esc_val_out,
++    uint32_t         esc_cap,
++    uint32_t        *n_escapes_out);
++
++/*
++ * Bit-exact decode back to raw uint16_t BF16 (0 bit flips for all 65536 bit patterns).
++ * Returns 0 on success, negative error code on failure.
++ */
++int ggml_bf16_e4m8_dequant_u16(
++    const block_bf16_e4m8 *blocks,
++    const uint32_t         lut[16],
++    const uint32_t        *row_ptr,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    uint32_t               n_rows,
++    uint32_t               n_cols,
++    uint16_t              *out_bf16);
++
++/*
++ * Dequantize E4M8 matrix to float32 (ggml dequantize_row_q_t compatible).
++ */
++int ggml_bf16_e4m8_dequant_f32(
++    const block_bf16_e4m8 *blocks,
++    const uint32_t         lut[16],
++    const uint32_t        *row_ptr,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    uint32_t               n_rows,
++    uint32_t               n_cols,
++    float                 *out_f32);
++
++/*
++ * Single-row fused dot product (ggml_vec_dot_t style): *s = dot(row, x).
++ */
++void ggml_vec_dot_bf16_e4m8_f32(
++    uint32_t               n_cols,
++    float                 *s,
++    const block_bf16_e4m8 *row_blocks,
++    const uint32_t         lut[16],
++    uint32_t               esc_begin,
++    uint32_t               esc_end,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    const float           *x);
++
++/*
++ * Matrix-vector multiply y[n_rows] = W_e4m8[n_rows, n_cols] @ x[n_cols].
++ */
++int ggml_mul_mv_bf16_e4m8_f32(
++    const block_bf16_e4m8 *blocks,
++    const uint32_t         lut[16],
++    const uint32_t        *row_ptr,
++    const uint16_t        *esc_col,
++    const uint16_t        *esc_val,
++    uint32_t               n_rows,
++    uint32_t               n_cols,
++    const float           *x,
++    float                 *y);
++
++/* -------------------------------------------------------------------------
++ * GGML_TYPE_BW16_PACK6 API (Certified Lossless Facet)
++ * ------------------------------------------------------------------------- */
++
++/*
++ * Count CSR escapes (|z| > 31) in z_codes[n_rows, n_cols].
++ * Returns UINT32_MAX on invalid arguments.
++ */
++uint32_t ggml_bw16_pack6_count_escapes(
++    const int8_t *z_codes,
++    uint32_t      n_rows,
++    uint32_t      n_cols);
++
++/*
++ * Pack signed int8 z_codes[n_rows, n_cols] into 6-bit SoA (p0, p1, p2) + CSR escapes.
++ * Exact parity with pack_bw16_pack6() in vllm_facet_bw16_plugin.py.
++ */
++int ggml_bw16_pack6_pack(
++    const int8_t *z_codes,
++    uint32_t      n_rows,
++    uint32_t      n_cols,
++    uint32_t     *p0_out,
++    uint32_t     *p1_out,
++    uint32_t     *p2_out,
++    uint32_t     *esc_row_ptr_out,
++    uint16_t     *esc_col_out,
++    int8_t       *esc_z_out,
++    uint32_t      esc_cap,
++    uint32_t     *n_escapes_out);
++
++/*
++ * Exact integer code roundtrip: unpack (p0, p1, p2) + CSR escapes back to int8 z_codes.
++ */
++int ggml_bw16_pack6_unpack_z(
++    const uint32_t *p0,
++    const uint32_t *p1,
++    const uint32_t *p2,
++    const uint32_t *esc_row_ptr,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    int8_t         *z_out);
++
++/*
++ * Dequantize BW16-Pack6 weights in rotated space to float32:
++ *   w[r, c] = (2 * z[r, c] + parity(cid[r, c/16], c % 16)) * scales[r, c/64] * delta
++ * If scales is NULL, unit scales (1.0f) are used (BiIP mode).
++ */
++int ggml_bw16_pack6_dequant_f32(
++    const uint32_t *p0,
++    const uint32_t *p1,
++    const uint32_t *p2,
++    const uint8_t  *cid,
++    const float    *scales,
++    float           delta,
++    const uint32_t *esc_row_ptr,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    float          *out_f32);
++
++/*
++ * Block-64 normalized Fast Walsh-Hadamard Transform (scale = 1/8).
++ *   - is_sequency_t == 0: Sylvester H_64 (x_blk @ H_64)
++ *   - is_sequency_t != 0: BiIP sequency H_ip^T (x_blk @ H_ip^T)
++ * Supports in-place execution (y == x).
++ */
++int ggml_fwht64_f32(
++    const float *x,
++    float       *y,
++    uint32_t     n,
++    int          is_sequency_t);
++
++/*
++ * Single-row fused dot product for BW16-Pack6: *s = dot(row, x).
++ */
++void ggml_vec_dot_bw16_pack6_f32(
++    uint32_t        n_cols,
++    float          *s,
++    const uint32_t *row_p0,
++    const uint32_t *row_p1,
++    const uint32_t *row_p2,
++    const uint8_t  *row_cid,
++    const float    *row_scales,
++    float           delta,
++    uint32_t        esc_begin,
++    uint32_t        esc_end,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    const float    *x);
++
++/*
++ * Full GEMV y[n_rows] = W_bw16[n_rows, n_cols] @ (FWHT64(x) if apply_fwht64 else x).
++ */
++int ggml_mul_mv_bw16_pack6_f32(
++    const uint32_t *p0,
++    const uint32_t *p1,
++    const uint32_t *p2,
++    const uint8_t  *cid,
++    const float    *scales,
++    float           delta,
++    const uint32_t *esc_row_ptr,
++    const uint16_t *esc_col,
++    const int8_t   *esc_z,
++    uint32_t        n_rows,
++    uint32_t        n_cols,
++    const float    *x,
++    float          *y,
++    int             apply_fwht64,
++    int             is_sequency_t);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* GGML_E4M8_BW16_H */
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index 587ff56..53d45e9 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -76,6 +76,7 @@ set(METALLIB_KERNEL_SOURCES
+     kernels/argsort.metal
+     kernels/pool.metal
+     kernels/misc.metal
++    kernels/ggml_e4m8_bw16.metal
+ )
+ 
+ if (GGML_METAL_EMBED_LIBRARY)
+diff --git a/ggml/src/ggml-metal/kernels/ggml_e4m8_bw16.metal b/ggml/src/ggml-metal/kernels/ggml_e4m8_bw16.metal
+new file mode 100644
+index 0000000..761d06c
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/ggml_e4m8_bw16.metal
+@@ -0,0 +1,336 @@
++/*
++ * ggml_e4m8_bw16.metal — Apple Silicon Metal kernels for GGML_TYPE_BF16_E4M8 and GGML_TYPE_BW16_PACK6.
++ *
++ * Follows upstream ggml-metal.metal conventions:
++ *   - 32-lane SIMD-group reduction via simd_sum()
++ *   - Threadgroup-cached 16-entry exponent LUT for E4M8
++ *   - Coalesced uint2 / uint4 loads across 256-weight E4M8 blocks and 16-weight BW16 sub-blocks
++ *   - Exact CSR escape accumulation for bit-exact BF16 parity (0 bit flips)
++ */
++
++#include <metal_stdlib>
++using namespace metal;
++
++constant ushort GGML_BW16_RM14_MASKS[32] = {
++    0x0000u, 0xAAAAu, 0xCCCCu, 0x6666u, 0xF0F0u, 0x5A5Au, 0x3C3Cu, 0x9696u,
++    0xFF00u, 0x55AAu, 0x33CCu, 0x9966u, 0x0FF0u, 0xA55Au, 0xC33Cu, 0x6996u,
++    0xFFFFu, 0x5555u, 0x3333u, 0x9999u, 0x0F0Fu, 0xA5A5u, 0xC3C3u, 0x6969u,
++    0x00FFu, 0xAA55u, 0xCC33u, 0x6699u, 0xF00Fu, 0x5AA5u, 0x3CC3u, 0x9669u,
++};
++
++constant uchar GGML_FWHT64_SEQ_PERM[64] = {
++     0u, 32u, 48u, 16u, 24u, 56u, 40u,  8u, 12u, 44u, 60u, 28u, 20u, 52u, 36u,  4u,
++     6u, 38u, 54u, 22u, 30u, 62u, 46u, 14u, 10u, 42u, 58u, 26u, 18u, 50u, 34u,  2u,
++     3u, 35u, 51u, 19u, 27u, 59u, 43u, 11u, 15u, 47u, 63u, 31u, 23u, 55u, 39u,  7u,
++     5u, 37u, 53u, 21u, 29u, 61u, 45u, 13u,  9u, 41u, 57u, 25u, 17u, 49u, 33u,  1u,
++};
++
++struct ggml_e4m8_args {
++    uint n_rows;
++    uint n_cols;
++};
++
++struct ggml_bw16_args {
++    uint  n_rows;
++    uint  n_cols;
++    float delta;
++    uint  has_scales;
++    uint  has_escapes;
++};
++
++struct ggml_fwht64_args {
++    uint n_elem;
++    uint is_sequency_t;
++};
++
++/* -------------------------------------------------------------------------
++ * GGML_TYPE_BF16_E4M8: Fused GEMV (4 rows per SIMD-group, 8 SIMD-groups/TG)
++ * Grid: ceil(n_rows / 32) threadgroups of 256 threads (8 simdgroups x 32 lanes)
++ * ------------------------------------------------------------------------- */
++kernel void kernel_mul_mv_bf16_e4m8_f32(
++    constant ggml_e4m8_args & args    [[buffer(0)]],
++    const device uint       * packed  [[buffer(1)]],
++    const device uint       * lut     [[buffer(2)]],
++    const device uint       * row_ptr [[buffer(3)]],
++    const device ushort     * esc_col [[buffer(4)]],
++    const device ushort     * esc_val [[buffer(5)]],
++    const device float      * x       [[buffer(6)]],
++    device float            * y       [[buffer(7)]],
++    uint tgid [[threadgroup_position_in_grid]],
++    uint tid  [[thread_position_in_threadgroup]],
++    uint sgid [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]])
++{
++    threadgroup uint elut[16];
++    if (tid < 16u) {
++        elut[tid] = lut[tid];
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const uint N     = args.n_rows;
++    const uint K     = args.n_cols;
++    const uint n_blk = K >> 8; /* K / 256 */
++    const uint row0  = (tgid * 8u + sgid) * 4u;
++    if (row0 >= N) {
++        return;
++    }
++
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++    float acc2 = 0.0f;
++    float acc3 = 0.0f;
++
++    const device float4 * xv = (const device float4 *)x;
++
++    for (uint blk = 0u; blk < n_blk; ++blk) {
++        const uint   x_idx = blk * 64u + lane * 2u;
++        const float4 xa    = xv[x_idx];
++        const float4 xb    = xv[x_idx + 1u];
++
++        #define E4M8_ACC_ROW(R_OFF, ACC)                                                                          \
++            do {                                                                                                  \
++                const device uint * bp = packed + (ulong(row0 + (R_OFF)) * ulong(n_blk) + ulong(blk)) * 96ul;     \
++                const uint2 s01 = ((const device uint2 *)bp)[lane];                                               \
++                const uint  s0  = s01.x;                                                                          \
++                const uint  s1  = s01.y;                                                                          \
++                const uint  nb  = bp[64u + lane];                                                                 \
++                const float fw0 = as_type<float>(((s0 & 0x00000080u) << 24) | elut[(nb >>  0) & 0xFu] | ((s0 & 0x0000007Fu) << 16)); \
++                const float fw1 = as_type<float>(((s0 & 0x00008000u) << 16) | elut[(nb >>  4) & 0xFu] | ((s0 & 0x00007F00u) <<  8)); \
++                const float fw2 = as_type<float>(((s0 & 0x00800000u) <<  8) | elut[(nb >>  8) & 0xFu] | ((s0 & 0x007F0000u)      )); \
++                const float fw3 = as_type<float>(((s0 & 0x80000000u)      ) | elut[(nb >> 12) & 0xFu] | ((s0 & 0x7F000000u) >>  8)); \
++                const float fw4 = as_type<float>(((s1 & 0x00000080u) << 24) | elut[(nb >> 16) & 0xFu] | ((s1 & 0x0000007Fu) << 16)); \
++                const float fw5 = as_type<float>(((s1 & 0x00008000u) << 16) | elut[(nb >> 20) & 0xFu] | ((s1 & 0x00007F00u) <<  8)); \
++                const float fw6 = as_type<float>(((s1 & 0x00800000u) <<  8) | elut[(nb >> 24) & 0xFu] | ((s1 & 0x007F0000u)      )); \
++                const float fw7 = as_type<float>(((s1 & 0x80000000u)      ) | elut[(nb >> 28) & 0xFu] | ((s1 & 0x7F000000u) >>  8)); \
++                (ACC) = fma(fw0, xa.x, (ACC)); (ACC) = fma(fw1, xa.y, (ACC));                                     \
++                (ACC) = fma(fw2, xa.z, (ACC)); (ACC) = fma(fw3, xa.w, (ACC));                                     \
++                (ACC) = fma(fw4, xb.x, (ACC)); (ACC) = fma(fw5, xb.y, (ACC));                                     \
++                (ACC) = fma(fw6, xb.z, (ACC)); (ACC) = fma(fw7, xb.w, (ACC));                                     \
++            } while (0)
++
++        E4M8_ACC_ROW(0u, acc0);
++        if (row0 + 1u < N) { E4M8_ACC_ROW(1u, acc1); }
++        if (row0 + 2u < N) { E4M8_ACC_ROW(2u, acc2); }
++        if (row0 + 3u < N) { E4M8_ACC_ROW(3u, acc3); }
++
++        #undef E4M8_ACC_ROW
++    }
++
++    #define E4M8_FIX_AND_STORE(R_OFF, ACC)                                                        \
++        do {                                                                                      \
++            if (row0 + (R_OFF) < N) {                                                             \
++                const uint ea = row_ptr[row0 + (R_OFF)];                                          \
++                const uint eb = row_ptr[row0 + (R_OFF) + 1u];                                     \
++                for (uint ei = ea + lane; ei < eb; ei += 32u) {                                   \
++                    const float wv = as_type<float>(uint(esc_val[ei]) << 16);                     \
++                    (ACC) = fma(wv, x[esc_col[ei]], (ACC));                                       \
++                }                                                                                 \
++                const float tot = simd_sum((ACC));                                                \
++                if (lane == 0u) {                                                                 \
++                    y[row0 + (R_OFF)] = tot;                                                      \
++                }                                                                                 \
++            }                                                                                     \
++        } while (0)
++
++    E4M8_FIX_AND_STORE(0u, acc0);
++    E4M8_FIX_AND_STORE(1u, acc1);
++    E4M8_FIX_AND_STORE(2u, acc2);
++    E4M8_FIX_AND_STORE(3u, acc3);
++
++    #undef E4M8_FIX_AND_STORE
++}
++
++/* -------------------------------------------------------------------------
++ * GGML_TYPE_BF16_E4M8: Bit-exact materialize to raw BF16 uint16 (prefill)
++ * Grid: ceil(n_rows / 8) threadgroups of 256 threads
++ * ------------------------------------------------------------------------- */
++kernel void kernel_dequant_bf16_e4m8_u16(
++    constant ggml_e4m8_args & args    [[buffer(0)]],
++    const device uint       * packed  [[buffer(1)]],
++    const device uint       * lut     [[buffer(2)]],
++    const device uint       * row_ptr [[buffer(3)]],
++    const device ushort     * esc_col [[buffer(4)]],
++    const device ushort     * esc_val [[buffer(5)]],
++    device ushort           * out_u16 [[buffer(6)]],
++    uint tgid [[threadgroup_position_in_grid]],
++    uint tid  [[thread_position_in_threadgroup]],
++    uint sgid [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]])
++{
++    threadgroup uint elut16[16];
++    if (tid < 16u) {
++        elut16[tid] = lut[tid] >> 16;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const uint N   = args.n_rows;
++    const uint K   = args.n_cols;
++    const uint row = tgid * 8u + sgid;
++    if (row >= N) {
++        return;
++    }
++
++    const uint     n_blk = K >> 8;
++    device uint4 * dst4  = (device uint4 *)(out_u16 + ulong(row) * ulong(K));
++
++    for (uint blk = 0u; blk < n_blk; ++blk) {
++        const device uint * bp  = packed + (ulong(row) * ulong(n_blk) + ulong(blk)) * 96ul;
++        const uint2         s01 = ((const device uint2 *)bp)[lane];
++        const uint          s0  = s01.x;
++        const uint          s1  = s01.y;
++        const uint          nb  = bp[64u + lane];
++
++        const uint w0 = ((s0 & 0x00000080u) <<  8) | elut16[(nb >>  0) & 0xFu] | ((s0 >>  0) & 0x7Fu);
++        const uint w1 = ((s0 & 0x00008000u)      ) | elut16[(nb >>  4) & 0xFu] | ((s0 >>  8) & 0x7Fu);
++        const uint w2 = ((s0 & 0x00800000u) >>  8) | elut16[(nb >>  8) & 0xFu] | ((s0 >> 16) & 0x7Fu);
++        const uint w3 = ((s0 & 0x80000000u) >> 16) | elut16[(nb >> 12) & 0xFu] | ((s0 >> 24) & 0x7Fu);
++        const uint w4 = ((s1 & 0x00000080u) <<  8) | elut16[(nb >> 16) & 0xFu] | ((s1 >>  0) & 0x7Fu);
++        const uint w5 = ((s1 & 0x00008000u)      ) | elut16[(nb >> 20) & 0xFu] | ((s1 >>  8) & 0x7Fu);
++        const uint w6 = ((s1 & 0x00800000u) >>  8) | elut16[(nb >> 24) & 0xFu] | ((s1 >> 16) & 0x7Fu);
++        const uint w7 = ((s1 & 0x80000000u) >> 16) | elut16[(nb >> 28) & 0xFu] | ((s1 >> 24) & 0x7Fu);
++
++        dst4[blk * 32u + lane] = uint4(w0 | (w1 << 16), w2 | (w3 << 16), w4 | (w5 << 16), w6 | (w7 << 16));
++    }
++
++    const uint      ea    = row_ptr[row];
++    const uint      eb    = row_ptr[row + 1u];
++    device ushort * dst16 = out_u16 + ulong(row) * ulong(K);
++    for (uint ei = ea + lane; ei < eb; ei += 32u) {
++        dst16[esc_col[ei]] = esc_val[ei];
++    }
++}
++
++/* -------------------------------------------------------------------------
++ * GGML_TYPE_BW16_PACK6: Fused GEMV (1 row per SIMD-group, 8 SIMD-groups/TG)
++ * Grid: ceil(n_rows / 8) threadgroups of 256 threads
++ * ------------------------------------------------------------------------- */
++kernel void kernel_mul_mv_bw16_pack6_f32(
++    constant ggml_bw16_args & args        [[buffer(0)]],
++    const device uint       * p0          [[buffer(1)]],
++    const device uint       * p1          [[buffer(2)]],
++    const device uint       * p2          [[buffer(3)]],
++    const device uchar      * cid         [[buffer(4)]],
++    const device float      * scales      [[buffer(5)]],
++    const device uint       * esc_row_ptr [[buffer(6)]],
++    const device ushort     * esc_col     [[buffer(7)]],
++    const device char       * esc_z       [[buffer(8)]],
++    const device float      * x           [[buffer(9)]],
++    device float            * y           [[buffer(10)]],
++    uint tgid [[threadgroup_position_in_grid]],
++    uint sgid [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]])
++{
++    const uint row = tgid * 8u + sgid;
++    if (row >= args.n_rows) {
++        return;
++    }
++
++    const uint  n_sb   = args.n_cols >> 4; /* n_cols / 16 */
++    const uint  n_grp  = args.n_cols >> 6; /* n_cols / 64 */
++    const ulong sb_off = ulong(row) * ulong(n_sb);
++    const ulong g_off  = ulong(row) * ulong(n_grp);
++
++    float acc = 0.0f;
++
++    for (uint sb = lane; sb < n_sb; sb += 32u) {
++        const uint   w0   = p0[sb_off + sb];
++        const uint   w1   = p1[sb_off + sb];
++        const uint   w2   = p2[sb_off + sb];
++        const ushort mask = GGML_BW16_RM14_MASKS[cid[sb_off + sb] & 31u];
++        const float  gs   = (args.has_scales != 0u ? scales[g_off + (sb >> 2)] : 1.0f) * args.delta;
++
++        const device float4 * xs = (const device float4 *)(x + sb * 16u);
++        const float4 x0 = xs[0];
++        const float4 x1 = xs[1];
++        const float4 x2 = xs[2];
++        const float4 x3 = xs[3];
++
++        const float z0  = float(int( w0        & 0x3Fu) - 32);
++        const float z1  = float(int((w0 >>  6) & 0x3Fu) - 32);
++        const float z2  = float(int((w0 >> 12) & 0x3Fu) - 32);
++        const float z3  = float(int((w0 >> 18) & 0x3Fu) - 32);
++        const float z4  = float(int((w0 >> 24) & 0x3Fu) - 32);
++        const float z5  = float(int(((w0 >> 30) & 0x03u) | ((w1 & 0x0Fu) << 2)) - 32);
++        const float z6  = float(int((w1 >>  4) & 0x3Fu) - 32);
++        const float z7  = float(int((w1 >> 10) & 0x3Fu) - 32);
++        const float z8  = float(int((w1 >> 16) & 0x3Fu) - 32);
++        const float z9  = float(int((w1 >> 22) & 0x3Fu) - 32);
++        const float z10 = float(int(((w1 >> 28) & 0x0Fu) | ((w2 & 0x03u) << 4)) - 32);
++        const float z11 = float(int((w2 >>  2) & 0x3Fu) - 32);
++        const float z12 = float(int((w2 >>  8) & 0x3Fu) - 32);
++        const float z13 = float(int((w2 >> 14) & 0x3Fu) - 32);
++        const float z14 = float(int((w2 >> 20) & 0x3Fu) - 32);
++        const float z15 = float(int((w2 >> 26) & 0x3Fu) - 32);
++
++        float sb_sum = 0.0f;
++        sb_sum = fma(fma(2.0f, z0,  float((mask >>  0) & 1u)), x0.x, sb_sum);
++        sb_sum = fma(fma(2.0f, z1,  float((mask >>  1) & 1u)), x0.y, sb_sum);
++        sb_sum = fma(fma(2.0f, z2,  float((mask >>  2) & 1u)), x0.z, sb_sum);
++        sb_sum = fma(fma(2.0f, z3,  float((mask >>  3) & 1u)), x0.w, sb_sum);
++        sb_sum = fma(fma(2.0f, z4,  float((mask >>  4) & 1u)), x1.x, sb_sum);
++        sb_sum = fma(fma(2.0f, z5,  float((mask >>  5) & 1u)), x1.y, sb_sum);
++        sb_sum = fma(fma(2.0f, z6,  float((mask >>  6) & 1u)), x1.z, sb_sum);
++        sb_sum = fma(fma(2.0f, z7,  float((mask >>  7) & 1u)), x1.w, sb_sum);
++        sb_sum = fma(fma(2.0f, z8,  float((mask >>  8) & 1u)), x2.x, sb_sum);
++        sb_sum = fma(fma(2.0f, z9,  float((mask >>  9) & 1u)), x2.y, sb_sum);
++        sb_sum = fma(fma(2.0f, z10, float((mask >> 10) & 1u)), x2.z, sb_sum);
++        sb_sum = fma(fma(2.0f, z11, float((mask >> 11) & 1u)), x2.w, sb_sum);
++        sb_sum = fma(fma(2.0f, z12, float((mask >> 12) & 1u)), x3.x, sb_sum);
++        sb_sum = fma(fma(2.0f, z13, float((mask >> 13) & 1u)), x3.y, sb_sum);
++        sb_sum = fma(fma(2.0f, z14, float((mask >> 14) & 1u)), x3.z, sb_sum);
++        sb_sum = fma(fma(2.0f, z15, float((mask >> 15) & 1u)), x3.w, sb_sum);
++
++        acc = fma(sb_sum, gs, acc);
++    }
++
++    if (args.has_escapes != 0u) {
++        const uint ea = esc_row_ptr[row];
++        const uint eb = esc_row_ptr[row + 1u];
++        for (uint ei = ea + lane; ei < eb; ei += 32u) {
++            const uint  col = esc_col[ei];
++            const float gs  = (args.has_scales != 0u ? scales[g_off + (col >> 6)] : 1.0f) * args.delta;
++            acc = fma(2.0f * float(int(esc_z[ei])) * gs, x[col], acc);
++        }
++    }
++
++    const float tot = simd_sum(acc);
++    if (lane == 0u) {
++        y[row] = tot;
++    }
++}
++
++/* -------------------------------------------------------------------------
++ * Block-64 Normalized FWHT (Sylvester H_64 or BiIP sequency H_ip^T)
++ * Grid: (n_elem / 64) threadgroups of 64 threads
++ * ------------------------------------------------------------------------- */
++kernel void kernel_fwht64_f32(
++    constant ggml_fwht64_args & args [[buffer(0)]],
++    const device float        * x    [[buffer(1)]],
++    device float              * y    [[buffer(2)]],
++    uint tgid [[threadgroup_position_in_grid]],
++    uint tid  [[thread_position_in_threadgroup]])
++{
++    threadgroup float buf[64];
++    const uint base = tgid * 64u;
++    if (base + tid >= args.n_elem) {
++        return;
++    }
++
++    if (args.is_sequency_t != 0u) {
++        buf[GGML_FWHT64_SEQ_PERM[tid]] = x[base + tid];
++    } else {
++        buf[tid] = x[base + tid];
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint stride = 1u; stride < 64u; stride <<= 1) {
++        const uint partner = tid ^ stride;
++        const float a = buf[tid];
++        const float b = buf[partner];
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        buf[tid] = (tid < partner) ? (a + b) : (b - a);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    y[base + tid] = buf[tid] * 0.125f;
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 263e20b..cb04853 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -407,6 +407,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
++    llama_build_and_test(test-georefine-e4m8-bw16.c  LABEL "main behavior"  LINK ggml ggml-cpu)
++    target_include_directories(test-georefine-e4m8-bw16 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-georefine-e4m8-bw16.c b/tests/test-georefine-e4m8-bw16.c
+new file mode 100644
+index 0000000..641435a
+--- /dev/null
++++ b/tests/test-georefine-e4m8-bw16.c
+@@ -0,0 +1,445 @@
++/*
++ * test-georefine-e4m8-bw16.c — Integration test inside llama.cpp for:
++ *   - GGML_TYPE_BF16_E4M8  (Bit-Exact Clear: 0 bit flips across all 65536 BF16 bit patterns + GEMV)
++ *   - GGML_TYPE_BW16_PACK6 (Certified Lossless Facet: 6-bit SoA + CSR escapes + FWHT-64 + GEMV)
++ */
++
++#include "ggml.h"
++#include "ggml-cpu.h"
++#include "ggml_e4m8_bw16.h"
++
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static uint32_t lcg_next(uint32_t *state) {
++    *state = (*state) * 1664525u + 1013904223u;
++    return *state;
++}
++
++static float lcg_uniform(uint32_t *state) {
++    return ((float)(lcg_next(state) >> 8) / 16777216.0f) * 2.0f - 1.0f;
++}
++
++static uint16_t f32_to_bf16_bits(float v) {
++    uint32_t u = 0u;
++    memcpy(&u, &v, sizeof(u));
++    return (uint16_t)(u >> 16);
++}
++
++static float bf16_bits_to_f32(uint16_t b) {
++    ggml_bf16_t gb;
++    gb.bits = b;
++    return ggml_bf16_to_fp32(gb);
++}
++
++static int test_e4m8_exhaustive_65536(void) {
++    const uint32_t n_rows = 256u;
++    const uint32_t n_cols = 256u;
++    const size_t   n_elem = (size_t)n_rows * (size_t)n_cols;
++
++    uint16_t        *w_in    = (uint16_t *)malloc(n_elem * sizeof(uint16_t));
++    uint16_t        *w_out   = (uint16_t *)malloc(n_elem * sizeof(uint16_t));
++    block_bf16_e4m8 *blocks  = (block_bf16_e4m8 *)malloc((size_t)n_rows * (n_cols / QK_BF16_E4M8) * sizeof(block_bf16_e4m8));
++    uint32_t        *row_ptr = (uint32_t *)malloc((size_t)(n_rows + 1u) * sizeof(uint32_t));
++    uint32_t         lut[16];
++
++    if (!w_in || !w_out || !blocks || !row_ptr) {
++        fprintf(stderr, "FAIL: OOM in test_e4m8_exhaustive_65536\n");
++        return 1;
++    }
++
++    for (size_t i = 0; i < n_elem; ++i) {
++        w_in[i] = (uint16_t)i;
++    }
++
++    uint32_t expected_esc = ggml_bf16_e4m8_count_escapes(w_in, n_rows, n_cols, lut);
++    if (expected_esc == UINT32_MAX || expected_esc == 0u) {
++        fprintf(stderr, "FAIL: unexpected escape count %u in exhaustive 65536 test\n", expected_esc);
++        return 1;
++    }
++
++    uint16_t *esc_col = (uint16_t *)malloc((size_t)expected_esc * sizeof(uint16_t));
++    uint16_t *esc_val = (uint16_t *)malloc((size_t)expected_esc * sizeof(uint16_t));
++    uint32_t  n_esc   = 0u;
++
++    int rc = ggml_bf16_e4m8_pack(w_in, n_rows, n_cols, blocks, lut, row_ptr, esc_col, esc_val, expected_esc, &n_esc);
++    if (rc != 0 || n_esc != expected_esc) {
++        fprintf(stderr, "FAIL: ggml_bf16_e4m8_pack rc=%d n_esc=%u expected=%u\n", rc, n_esc, expected_esc);
++        return 1;
++    }
++
++    rc = ggml_bf16_e4m8_dequant_u16(blocks, lut, row_ptr, esc_col, esc_val, n_rows, n_cols, w_out);
++    if (rc != 0) {
++        fprintf(stderr, "FAIL: ggml_bf16_e4m8_dequant_u16 rc=%d\n", rc);
++        return 1;
++    }
++
++    uint32_t bit_flips = 0u;
++    for (size_t i = 0; i < n_elem; ++i) {
++        if (w_in[i] != w_out[i]) {
++            bit_flips += 1u;
++        }
++    }
++
++    free(w_in);
++    free(w_out);
++    free(blocks);
++    free(row_ptr);
++    free(esc_col);
++    free(esc_val);
++
++    if (bit_flips != 0u) {
++        fprintf(stderr, "FAIL: exhaustive BF16 E4M8 had %u bit flips\n", bit_flips);
++        return 1;
++    }
++
++    printf("[PASS] test_e4m8_exhaustive_65536: 65536/65536 bit patterns exact (0 bit flips, escapes=%u)\n", n_esc);
++    return 0;
++}
++
++static int test_e4m8_realistic_gemv(void) {
++    const uint32_t n_rows = 32u;
++    const uint32_t n_cols = 1024u;
++    const size_t   n_elem = (size_t)n_rows * (size_t)n_cols;
++
++    uint16_t        *w_bf16  = (uint16_t *)malloc(n_elem * sizeof(uint16_t));
++    uint16_t        *w_rt    = (uint16_t *)malloc(n_elem * sizeof(uint16_t));
++    float           *w_f32   = (float *)malloc(n_elem * sizeof(float));
++    float           *x       = (float *)malloc((size_t)n_cols * sizeof(float));
++    float           *y_e4m8  = (float *)malloc((size_t)n_rows * sizeof(float));
++    float           *y_ref   = (float *)malloc((size_t)n_rows * sizeof(float));
++    block_bf16_e4m8 *blocks  = (block_bf16_e4m8 *)malloc((size_t)n_rows * (n_cols / QK_BF16_E4M8) * sizeof(block_bf16_e4m8));
++    uint32_t        *row_ptr = (uint32_t *)malloc((size_t)(n_rows + 1u) * sizeof(uint32_t));
++    uint32_t         lut[16];
++
++    uint32_t rng = 0x12345678u;
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        for (uint32_t c = 0u; c < n_cols; ++c) {
++            float val = (lcg_uniform(&rng) + lcg_uniform(&rng) + lcg_uniform(&rng)) * 0.04f;
++            if ((r * n_cols + c) % 199u == 0u) {
++                /* Rare outlier to exercise CSR escape path */
++                val = ((c & 1u) ? 1.0f : -1.0f) * 18.5f;
++            } else if ((r * n_cols + c) % 311u == 0u) {
++                /* Tiny subnormal / near-zero exponent to exercise low-exponent escape */
++                val = 1.0e-35f;
++            }
++            w_bf16[(size_t)r * n_cols + c] = f32_to_bf16_bits(val);
++        }
++    }
++    for (uint32_t c = 0u; c < n_cols; ++c) {
++        x[c] = lcg_uniform(&rng);
++    }
++
++    uint32_t expected_esc = ggml_bf16_e4m8_count_escapes(w_bf16, n_rows, n_cols, lut);
++    uint16_t *esc_col = (uint16_t *)malloc((size_t)(expected_esc > 0u ? expected_esc : 1u) * sizeof(uint16_t));
++    uint16_t *esc_val = (uint16_t *)malloc((size_t)(expected_esc > 0u ? expected_esc : 1u) * sizeof(uint16_t));
++    uint32_t  n_esc   = 0u;
++
++    int rc = ggml_bf16_e4m8_pack(w_bf16, n_rows, n_cols, blocks, lut, row_ptr, esc_col, esc_val, expected_esc, &n_esc);
++    if (rc != 0 || n_esc != expected_esc || n_esc == 0u) {
++        fprintf(stderr, "FAIL: realistic E4M8 pack rc=%d n_esc=%u expected=%u\n", rc, n_esc, expected_esc);
++        return 1;
++    }
++
++    rc = ggml_bf16_e4m8_dequant_u16(blocks, lut, row_ptr, esc_col, esc_val, n_rows, n_cols, w_rt);
++    if (rc != 0) {
++        fprintf(stderr, "FAIL: realistic E4M8 dequant_u16 rc=%d\n", rc);
++        return 1;
++    }
++
++    uint32_t bit_flips = 0u;
++    for (size_t i = 0; i < n_elem; ++i) {
++        if (w_bf16[i] != w_rt[i]) {
++            bit_flips += 1u;
++        }
++    }
++    if (bit_flips != 0u) {
++        fprintf(stderr, "FAIL: realistic E4M8 dequant_u16 had %u bit flips\n", bit_flips);
++        return 1;
++    }
++
++    rc = ggml_bf16_e4m8_dequant_f32(blocks, lut, row_ptr, esc_col, esc_val, n_rows, n_cols, w_f32);
++    if (rc != 0) {
++        fprintf(stderr, "FAIL: realistic E4M8 dequant_f32 rc=%d\n", rc);
++        return 1;
++    }
++
++    uint32_t f32_mismatch = 0u;
++    for (size_t i = 0; i < n_elem; ++i) {
++        float ref = bf16_bits_to_f32(w_bf16[i]);
++        uint32_t u_got = 0u, u_ref = 0u;
++        memcpy(&u_got, &w_f32[i], sizeof(u_got));
++        memcpy(&u_ref, &ref, sizeof(u_ref));
++        if (u_got != u_ref) {
++            f32_mismatch += 1u;
++        }
++    }
++    if (f32_mismatch != 0u) {
++        fprintf(stderr, "FAIL: realistic E4M8 dequant_f32 had %u bit mismatches vs ggml_bf16_to_fp32\n", f32_mismatch);
++        return 1;
++    }
++
++    rc = ggml_mul_mv_bf16_e4m8_f32(blocks, lut, row_ptr, esc_col, esc_val, n_rows, n_cols, x, y_e4m8);
++    if (rc != 0) {
++        fprintf(stderr, "FAIL: ggml_mul_mv_bf16_e4m8_f32 rc=%d\n", rc);
++        return 1;
++    }
++
++    float max_abs_err = 0.0f;
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        double acc = 0.0;
++        for (uint32_t c = 0u; c < n_cols; ++c) {
++            acc += (double)bf16_bits_to_f32(w_bf16[(size_t)r * n_cols + c]) * (double)x[c];
++        }
++        y_ref[r] = (float)acc;
++        float err = fabsf(y_e4m8[r] - y_ref[r]);
++        if (err > max_abs_err) {
++            max_abs_err = err;
++        }
++
++        float dot_row = 0.0f;
++        ggml_vec_dot_bf16_e4m8_f32(
++            n_cols,
++            &dot_row,
++            blocks + (size_t)r * (n_cols / QK_BF16_E4M8),
++            lut,
++            row_ptr[r],
++            row_ptr[r + 1u],
++            esc_col,
++            esc_val,
++            x);
++        if (dot_row != y_e4m8[r]) {
++            fprintf(stderr, "FAIL: vec_dot != mul_mv on row %u\n", r);
++            return 1;
++        }
++    }
++
++    free(w_bf16);
++    free(w_rt);
++    free(w_f32);
++    free(x);
++    free(y_e4m8);
++    free(y_ref);
++    free(blocks);
++    free(row_ptr);
++    free(esc_col);
++    free(esc_val);
++
++    if (max_abs_err > 1e-4f) {
++        fprintf(stderr, "FAIL: E4M8 GEMV max_abs_err=%.6g > 1e-4\n", (double)max_abs_err);
++        return 1;
++    }
++
++    printf("[PASS] test_e4m8_realistic_gemv: 32x1024 exact (0 bit flips, escapes=%u, max_abs_err=%.3e)\n", n_esc, (double)max_abs_err);
++    return 0;
++}
++
++static int test_bw16_pack6_and_fwht(void) {
++    const uint32_t n_rows = 16u;
++    const uint32_t n_cols = 512u;
++    const uint32_t n_sb   = n_cols / QK_BW16_SUBBLOCK;
++    const uint32_t n_grp  = n_cols / QK_BW16_PACK6;
++    const size_t   n_elem = (size_t)n_rows * (size_t)n_cols;
++    const float    delta  = 0.03125f;
++
++    int8_t   *z_in    = (int8_t *)malloc(n_elem * sizeof(int8_t));
++    int8_t   *z_out   = (int8_t *)malloc(n_elem * sizeof(int8_t));
++    uint32_t *p0      = (uint32_t *)malloc((size_t)n_rows * n_sb * sizeof(uint32_t));
++    uint32_t *p1      = (uint32_t *)malloc((size_t)n_rows * n_sb * sizeof(uint32_t));
++    uint32_t *p2      = (uint32_t *)malloc((size_t)n_rows * n_sb * sizeof(uint32_t));
++    uint8_t  *cid     = (uint8_t *)malloc((size_t)n_rows * n_sb * sizeof(uint8_t));
++    float    *scales  = (float *)malloc((size_t)n_rows * n_grp * sizeof(float));
++    uint32_t *row_ptr = (uint32_t *)malloc((size_t)(n_rows + 1u) * sizeof(uint32_t));
++    float    *w_deq   = (float *)malloc(n_elem * sizeof(float));
++    float    *x       = (float *)malloc((size_t)n_cols * sizeof(float));
++    float    *x_rot   = (float *)malloc((size_t)n_cols * sizeof(float));
++    float    *x_inv   = (float *)malloc((size_t)n_cols * sizeof(float));
++    float    *y_got   = (float *)malloc((size_t)n_rows * sizeof(float));
++
++    uint32_t rng = 0xCAFEBABEu;
++    for (size_t i = 0; i < n_elem; ++i) {
++        int v = (int)(lcg_next(&rng) % 63u) - 31;
++        if (i % 137u == 0u) {
++            /* Deliberate CSR escapes (|z| > 31) */
++            const int8_t esc_samples[6] = { -127, -64, -32, 32, 64, 127 };
++            v = esc_samples[(i / 137u) % 6u];
++        }
++        z_in[i] = (int8_t)v;
++    }
++    for (size_t i = 0; i < (size_t)n_rows * n_sb; ++i) {
++        cid[i] = (uint8_t)(lcg_next(&rng) & 31u);
++    }
++    for (size_t i = 0; i < (size_t)n_rows * n_grp; ++i) {
++        scales[i] = 0.5f + 0.5f * fabsf(lcg_uniform(&rng));
++    }
++    for (uint32_t c = 0u; c < n_cols; ++c) {
++        x[c] = lcg_uniform(&rng);
++    }
++
++    uint32_t expected_esc = ggml_bw16_pack6_count_escapes(z_in, n_rows, n_cols);
++    uint16_t *esc_col = (uint16_t *)malloc((size_t)(expected_esc > 0u ? expected_esc : 1u) * sizeof(uint16_t));
++    int8_t   *esc_z   = (int8_t *)malloc((size_t)(expected_esc > 0u ? expected_esc : 1u) * sizeof(int8_t));
++    uint32_t  n_esc   = 0u;
++
++    int rc = ggml_bw16_pack6_pack(z_in, n_rows, n_cols, p0, p1, p2, row_ptr, esc_col, esc_z, expected_esc, &n_esc);
++    if (rc != 0 || n_esc != expected_esc || n_esc == 0u) {
++        fprintf(stderr, "FAIL: ggml_bw16_pack6_pack rc=%d n_esc=%u expected=%u\n", rc, n_esc, expected_esc);
++        return 1;
++    }
++
++    rc = ggml_bw16_pack6_unpack_z(p0, p1, p2, row_ptr, esc_col, esc_z, n_rows, n_cols, z_out);
++    if (rc != 0) {
++        fprintf(stderr, "FAIL: ggml_bw16_pack6_unpack_z rc=%d\n", rc);
++        return 1;
++    }
++
++    uint32_t z_mismatch = 0u;
++    for (size_t i = 0; i < n_elem; ++i) {
++        if (z_in[i] != z_out[i]) {
++            z_mismatch += 1u;
++        }
++    }
++    if (z_mismatch != 0u) {
++        fprintf(stderr, "FAIL: BW16 pack6 z_codes had %u mismatches\n", z_mismatch);
++        return 1;
++    }
++
++    rc = ggml_bw16_pack6_dequant_f32(p0, p1, p2, cid, scales, delta, row_ptr, esc_col, esc_z, n_rows, n_cols, w_deq);
++    if (rc != 0) {
++        fprintf(stderr, "FAIL: ggml_bw16_pack6_dequant_f32 rc=%d\n", rc);
++        return 1;
++    }
++
++    /* Verify dequant formula against ground truth */
++    float max_deq_err = 0.0f;
++    for (uint32_t r = 0u; r < n_rows; ++r) {
++        for (uint32_t c = 0u; c < n_cols; ++c) {
++            const uint32_t sb   = c / 16u;
++            const uint32_t g    = c / 64u;
++            const uint16_t mask = ggml_bw16_rm14_masks[cid[(size_t)r * n_sb + sb] & 31u];
++            const float    par  = (float)((mask >> (c & 15u)) & 1u);
++            const float    gs   = scales[(size_t)r * n_grp + g] * delta;
++            const float    ref  = (2.0f * (float)z_in[(size_t)r * n_cols + c] + par) * gs;
++            const float    err  = fabsf(w_deq[(size_t)r * n_cols + c] - ref);
++            if (err > max_deq_err) {
++                max_deq_err = err;
++            }
++        }
++    }
++    if (max_deq_err > 1e-6f) {
++        fprintf(stderr, "FAIL: BW16 dequant max_err=%.6g > 1e-6\n", (double)max_deq_err);
++        return 1;
++    }
++
++    /* Verify FWHT-64 Sylvester involution: H_64(H_64(x)) == x */
++    if (ggml_fwht64_f32(x, x_rot, n_cols, 0) != 0 || ggml_fwht64_f32(x_rot, x_inv, n_cols, 0) != 0) {
++        fprintf(stderr, "FAIL: ggml_fwht64_f32 Sylvester failed\n");
++        return 1;
++    }
++    float max_fwht_err = 0.0f;
++    for (uint32_t c = 0u; c < n_cols; ++c) {
++        float err = fabsf(x_inv[c] - x[c]);
++        if (err > max_fwht_err) {
++            max_fwht_err = err;
++        }
++    }
++    if (max_fwht_err > 1e-5f) {
++        fprintf(stderr, "FAIL: FWHT-64 involution err=%.6g > 1e-5\n", (double)max_fwht_err);
++        return 1;
++    }
++
++    /* Verify mul_mv across all 3 modes: rotated (0), Sylvester FWHT (1,0), BiIP sequency FWHT (1,1) */
++    const int modes[3][2] = { {0, 0}, {1, 0}, {1, 1} };
++    float max_mv_err = 0.0f;
++    for (int m = 0; m < 3; ++m) {
++        const int apply_fwht = modes[m][0];
++        const int seq_t      = modes[m][1];
++
++        rc = ggml_mul_mv_bw16_pack6_f32(
++            p0, p1, p2, cid, scales, delta, row_ptr, esc_col, esc_z,
++            n_rows, n_cols, x, y_got, apply_fwht, seq_t);
++        if (rc != 0) {
++            fprintf(stderr, "FAIL: ggml_mul_mv_bw16_pack6_f32 mode (%d,%d) rc=%d\n", apply_fwht, seq_t, rc);
++            return 1;
++        }
++
++        const float *x_eff = x;
++        if (apply_fwht) {
++            ggml_fwht64_f32(x, x_rot, n_cols, seq_t);
++            x_eff = x_rot;
++        }
++
++        for (uint32_t r = 0u; r < n_rows; ++r) {
++            double acc = 0.0;
++            for (uint32_t c = 0u; c < n_cols; ++c) {
++                acc += (double)w_deq[(size_t)r * n_cols + c] * (double)x_eff[c];
++            }
++            float err = fabsf(y_got[r] - (float)acc);
++            if (err > max_mv_err) {
++                max_mv_err = err;
++            }
++        }
++    }
++
++    free(z_in);
++    free(z_out);
++    free(p0);
++    free(p1);
++    free(p2);
++    free(cid);
++    free(scales);
++    free(row_ptr);
++    free(w_deq);
++    free(x);
++    free(x_rot);
++    free(x_inv);
++    free(y_got);
++    free(esc_col);
++    free(esc_z);
++
++    if (max_mv_err > 1e-4f) {
++        fprintf(stderr, "FAIL: BW16 GEMV max_err=%.6g > 1e-4\n", (double)max_mv_err);
++        return 1;
++    }
++
++    printf("[PASS] test_bw16_pack6_and_fwht: 16x512 exact z roundtrip (escapes=%u, deq_err=%.3e, fwht_err=%.3e, mv_err=%.3e)\n",
++           n_esc, (double)max_deq_err, (double)max_fwht_err, (double)max_mv_err);
++    return 0;
++}
++
++int main(void) {
++    /* Touch real ggml runtime context to confirm full linkage with libggml + libggml-cpu */
++    struct ggml_init_params params = {
++        .mem_size   = 1024 * 1024,
++        .mem_buffer = NULL,
++        .no_alloc   = false,
++    };
++    struct ggml_context *ctx = ggml_init(params);
++    if (!ctx) {
++        fprintf(stderr, "FAIL: ggml_init returned NULL\n");
++        return 1;
++    }
++    struct ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
++    if (!t || ggml_nelements(t) != 64) {
++        fprintf(stderr, "FAIL: ggml_new_tensor_1d failed\n");
++        ggml_free(ctx);
++        return 1;
++    }
++    ggml_free(ctx);
++
++    int failures = 0;
++    failures += test_e4m8_exhaustive_65536();
++    failures += test_e4m8_realistic_gemv();
++    failures += test_bw16_pack6_and_fwht();
++
++    if (failures != 0) {
++        fprintf(stderr, "FAILED (%d test groups failed)\n", failures);
++        return 1;
++    }
++
++    printf("ALL GEOREFINE E4M8 + BW16 TESTS PASSED (0 bit flips)\n");
++    return 0;
++}

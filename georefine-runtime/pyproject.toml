@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "georefine-runtime"
+version = "0.1.0"
+description = "Unified native lossless codec runtime (E4M8 Clear + BW16-Pack6 Facet) for stock vLLM, SGLang, mlx-lm, and transformers."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.2"]
+vllm = ["vllm>=0.6", "torch>=2.2"]
+sglang = ["sglang>=0.4", "torch>=2.2"]
+mlx = ["mlx>=0.20"]
+transformers = ["transformers>=4.45", "torch>=2.2"]
+
+[project.entry-points."vllm.general_plugins"]
+georefine_facet_bw16 = "georefine_runtime.vllm_plugin:register"
+georefine_clear_e4m8 = "georefine_runtime.vllm_plugin:register"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["georefine_runtime*"]
