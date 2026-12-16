@@ -44,10 +44,10 @@ Measured on **NVIDIA RTX PRO 6000 Blackwell (96 GB)** with end-to-end disk reloa
 
 | Checkpoint | ARC-Challenge (N=200) | MMLU (N=200) | GSM8K (N=64) | HumanEval (N=40) | Live KL (nats) | Min Layer Cos |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `Qwen/Qwen4-35B-A3B` (BF16) | 95.50% | 77.00% | **95.31%** (1024-tok) | 85.00% (34/40) | — | — |
-| **Selenite-Qwen4-35B-A3B-Facet** | **95.50%** | **75.50%** | **59.38%** *(256-tok cap vs 54.69% BF16)* | **90.00%** (36/40) | **0.016305** | **0.990605** |
-| `Qwen4-35B-A3B` Abliterated (BF16) | 94.00% | 79.50% | 68.75% *(256-tok cap)* | 92.50% (37/40) | — | — |
-| **Selenite-Qwen4-35B-A3B-Abliterated-Facet** | **94.00%** | **77.00%** | **98.44%** (1024-tok) | **92.50%** (37/40) | **0.017623** | **0.991056** |
+| `Qwen/Qwen4-35B-A3B` (BF16) | 95.50% | 77.00% | **95.31%** (61/64) | 85.00% (34/40) | — | — |
+| **Selenite-Qwen4-35B-A3B-Facet** | **95.50%** | **75.50%** | **98.44%** (63/64) | **90.00%** (36/40) | **0.016305** | **0.990605** |
+| **Selenite-Qwen4-35B-A3B-Abliterated-Clear** (BF16) | 94.00% | 79.50% | **90.62%** (58/64) | 92.50% (37/40) | — | — |
+| **Selenite-Qwen4-35B-A3B-Abliterated-Facet** | **94.00%** | **77.00%** | **98.44%** (63/64) | **92.50%** (37/40) | **0.017623** | **0.991056** |
 
 ### Selenite-Qwen3.8-27B-Abliterated: 5-Stage Full-BF16 MPOA, Packed `.glcu` VRAM & Paired Benchmarks
 
