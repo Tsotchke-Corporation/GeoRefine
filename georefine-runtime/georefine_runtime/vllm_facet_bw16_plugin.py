@@ -35,6 +35,7 @@ import functools
 import hashlib
 import importlib
 import json
+import math
 import os
 import struct
 import sys
@@ -59,6 +60,28 @@ GLC_UNI_MAGIC = b"GLC-UNI1"
 BW16_COVOL = float(2.0 ** 0.75)  # Barnes-Wall Lambda_16 covolume^(1/16) = 2^(12/16)
 BW16_HUFF_LMAX = 12
 BW16_SPLIT_K = 8
+LM_HEAD_QUANT_GROUP_SIZE = 64
+LM_HEAD_QUANT_CHUNK_ROWS = 8192
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return bool(default)
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+def _get_lm_head_quant_mode() -> str:
+    raw = os.environ.get("GEOREFINE_FACET_LM_HEAD_QUANT", "none").strip().lower()
+    if raw in ("", "none", "0", "false", "off"):
+        return "none"
+    if raw in ("q8", "int8"):
+        return "q8"
+    if raw in ("q4", "int4"):
+        return "q4"
+    raise ValueError(
+        f"Unsupported GEOREFINE_FACET_LM_HEAD_QUANT={raw!r}; expected one of 'none', 'q8', 'q4'"
+    )
 
 # 32-entry RM(1,4) first-order Reed-Muller codeword masks (exact parity with glc_uni_core.c)
 RM14_MASKS_U16 = np.array(
@@ -930,6 +953,7 @@ class BW16HuffPayload:
     esc_row_ptr: np.ndarray | None = None    # int32[M+1]
     esc_col: np.ndarray | None = None        # uint16[nnz]
     esc_z: np.ndarray | None = None          # int8[nnz]
+    scales_f16: np.ndarray | None = None     # float16[M, K//64] when GEOREFINE_FACET_SCALES_F16=1
 
 
 def pack_bw16_pack6(
@@ -1224,7 +1248,9 @@ class GLCUniArchiveReader:
             bias=bias,
         )
 
-    def decode_bw16_to_huff(self, name: str, *, fh: Any = None) -> BW16HuffPayload:
+    def decode_bw16_to_huff(
+        self, name: str, *, fh: Any = None, scales_f16: bool | None = None
+    ) -> BW16HuffPayload:
         """Decode a `bw16_gsr64` entry and immediately pack into VRAM-ready `BW16HuffPayload`."""
         dec = self.decode_bw16_raw(name, fh=fh)
         M, K = int(dec.z_codes.shape[0]), int(dec.z_codes.shape[1])
@@ -1236,7 +1262,9 @@ class GLCUniArchiveReader:
             else np.ones(K, dtype=np.float32)
         )
 
+        use_f16_scales = _env_flag("GEOREFINE_FACET_SCALES_F16") if scales_f16 is None else bool(scales_f16)
         is_biip = dec.seed_in is not None and dec.seed_out is not None
+        scales_f16_arr: np.ndarray | None = None
         if is_biip:
             di = make_biip_signs(dec.seed_in, K)  # type: ignore[arg-type]
             do = make_biip_signs(dec.seed_out, M)  # type: ignore[arg-type]
@@ -1249,7 +1277,11 @@ class GLCUniArchiveReader:
         else:
             in_scale = inv_diag
             out_scale = None
-            scales_f32 = dec.scales_f16.astype(np.float32)
+            if use_f16_scales:
+                scales_f32 = None
+                scales_f16_arr = np.ascontiguousarray(dec.scales_f16, dtype=np.float16)
+            else:
+                scales_f32 = dec.scales_f16.astype(np.float32)
             delta_kernel = float(dec.delta)
 
         return BW16HuffPayload(
@@ -1266,9 +1298,12 @@ class GLCUniArchiveReader:
             out_features=M,
             in_features=K,
             bias=dec.bias,
+            scales_f16=scales_f16_arr,
         )
 
-    def decode_bw16_to_pack6(self, name: str, *, fh: Any = None) -> BW16HuffPayload:
+    def decode_bw16_to_pack6(
+        self, name: str, *, fh: Any = None, scales_f16: bool | None = None
+    ) -> BW16HuffPayload:
         """Decode a `bw16_gsr64` entry into bit-exact coalesced 6-bit SoA + rare CSR escape payload."""
         dec = self.decode_bw16_raw(name, fh=fh)
         M, K = int(dec.z_codes.shape[0]), int(dec.z_codes.shape[1])
@@ -1279,7 +1314,9 @@ class GLCUniArchiveReader:
             if dec.gsr_diag is not None
             else np.ones(K, dtype=np.float32)
         )
+        use_f16_scales = _env_flag("GEOREFINE_FACET_SCALES_F16") if scales_f16 is None else bool(scales_f16)
         is_biip = dec.seed_in is not None and dec.seed_out is not None
+        scales_f16_arr: np.ndarray | None = None
         if is_biip:
             di = make_biip_signs(dec.seed_in, K)  # type: ignore[arg-type]
             do = make_biip_signs(dec.seed_out, M)  # type: ignore[arg-type]
@@ -1291,7 +1328,11 @@ class GLCUniArchiveReader:
         else:
             in_scale = inv_diag
             out_scale = None
-            scales_f32 = dec.scales_f16.astype(np.float32)
+            if use_f16_scales:
+                scales_f32 = None
+                scales_f16_arr = np.ascontiguousarray(dec.scales_f16, dtype=np.float16)
+            else:
+                scales_f32 = dec.scales_f16.astype(np.float32)
             delta_kernel = float(dec.delta)
 
         return BW16HuffPayload(
@@ -1314,6 +1355,7 @@ class GLCUniArchiveReader:
             esc_row_ptr=esc_row_ptr,
             esc_col=esc_col,
             esc_z=esc_z,
+            scales_f16=scales_f16_arr,
         )
 
 
@@ -1358,7 +1400,13 @@ def _get_shared_splitk_buf(device: torch.device, numel: int) -> torch.Tensor:
 class FacetBW16HuffSlot(nn.Module):
     """Holds one compressed BW16-Huff matrix on-device (zero dense BF16 allocation)."""
 
-    def __init__(self, payload: BW16HuffPayload, device: torch.device | str = "cpu") -> None:
+    def __init__(
+        self,
+        payload: BW16HuffPayload,
+        device: torch.device | str = "cpu",
+        *,
+        scales_f16: bool | None = None,
+    ) -> None:
         super().__init__()
         dev = torch.device(device)
         self.out_features = int(payload.out_features)
@@ -1367,6 +1415,7 @@ class FacetBW16HuffSlot(nn.Module):
         self.is_biip = bool(payload.is_biip)
         self.source_name = str(payload.name)
         self.is_pack6 = payload.pack6_p0 is not None
+        use_f16_scales = _env_flag("GEOREFINE_FACET_SCALES_F16") if scales_f16 is None else bool(scales_f16)
 
         if self.is_pack6:
             assert payload.pack6_p0 is not None and payload.pack6_p1 is not None and payload.pack6_p2 is not None
@@ -1435,14 +1484,38 @@ class FacetBW16HuffSlot(nn.Module):
             torch.from_numpy(np.ascontiguousarray(payload.cid, dtype=np.uint8)).to(device=dev),
             persistent=True,
         )
-        if payload.scales_f32 is not None:
+        if payload.scales_f16 is not None and (use_f16_scales or payload.scales_f32 is None):
             self.register_buffer(
-                "scales_f32",
-                torch.from_numpy(np.ascontiguousarray(payload.scales_f32, dtype=np.float32)).to(device=dev),
+                "scales_f16",
+                torch.from_numpy(np.ascontiguousarray(payload.scales_f16, dtype=np.float16)).to(device=dev),
                 persistent=True,
             )
+            self.register_buffer("scales_f32", None, persistent=False)
+        elif payload.scales_f32 is not None:
+            if use_f16_scales:
+                self.register_buffer(
+                    "scales_f16",
+                    torch.from_numpy(np.ascontiguousarray(payload.scales_f32, dtype=np.float16)).to(device=dev),
+                    persistent=True,
+                )
+                self.register_buffer("scales_f32", None, persistent=False)
+            else:
+                self.register_buffer(
+                    "scales_f32",
+                    torch.from_numpy(np.ascontiguousarray(payload.scales_f32, dtype=np.float32)).to(device=dev),
+                    persistent=True,
+                )
+                self.register_buffer("scales_f16", None, persistent=False)
+        elif payload.scales_f16 is not None:
+            self.register_buffer(
+                "scales_f32",
+                torch.from_numpy(np.ascontiguousarray(payload.scales_f16, dtype=np.float32)).to(device=dev),
+                persistent=True,
+            )
+            self.register_buffer("scales_f16", None, persistent=False)
         else:
             self.register_buffer("scales_f32", None, persistent=False)
+            self.register_buffer("scales_f16", None, persistent=False)
 
         self.register_buffer(
             "in_scale",
@@ -1499,6 +1572,8 @@ class FacetBW16HuffSlot(nn.Module):
             total += self.huff_stream.nbytes + self.grp_bit_off.nbytes + self.huff_lut.nbytes
         if self.scales_f32 is not None:
             total += self.scales_f32.nbytes
+        if self.scales_f16 is not None:
+            total += self.scales_f16.nbytes
         if self.out_scale is not None:
             total += self.out_scale.nbytes
         if self.slot_bias is not None:
@@ -1508,6 +1583,8 @@ class FacetBW16HuffSlot(nn.Module):
     def _scales_tensor_on(self, device: torch.device) -> torch.Tensor:
         if self.scales_f32 is not None:
             return self.scales_f32
+        if self.scales_f16 is not None:
+            return self.scales_f16.to(device=device, dtype=torch.float32).contiguous()
         return _get_shared_unit_scales(device, self.out_features * (self.in_features // 64))
 
     def _dequant_rotated_cpu(self) -> torch.Tensor:
@@ -1518,6 +1595,8 @@ class FacetBW16HuffSlot(nn.Module):
         cid_np = self.cid.detach().cpu().numpy()
         if self.scales_f32 is not None:
             sc_np = self.scales_f32.detach().cpu().numpy()
+        elif self.scales_f16 is not None:
+            sc_np = self.scales_f16.detach().cpu().to(torch.float32).numpy()
         else:
             sc_np = np.ones((self.out_features, self.in_features // 64), dtype=np.float32)
 
@@ -1582,7 +1661,14 @@ class FacetBW16HuffSlot(nn.Module):
                     raise RuntimeError(f"CUDA FWHT64 pre-transform failed rc={rc_pre} on {self.source_name!r}")
             else:
                 x_rot_bf16 = apply_block64_mat(x_bf16_in * self._in_scale_bf16, self._h_in_bf16).contiguous()
-            scales_ptr = ctypes.c_void_p(self.scales_f32.data_ptr()) if self.scales_f32 is not None else None
+            _scales_f32_tmp: torch.Tensor | None = None
+            if self.scales_f32 is not None:
+                scales_ptr = ctypes.c_void_p(self.scales_f32.data_ptr())
+            elif self.scales_f16 is not None:
+                _scales_f32_tmp = self.scales_f16.to(torch.float32).contiguous()
+                scales_ptr = ctypes.c_void_p(_scales_f32_tmp.data_ptr())
+            else:
+                scales_ptr = None
             er_p = ctypes.c_void_p(self.esc_row_ptr.data_ptr()) if self.esc_row_ptr is not None else None
             ec_p = ctypes.c_void_p(self.esc_col.data_ptr()) if self.esc_col is not None else None
             ez_p = ctypes.c_void_p(self.esc_z.data_ptr()) if self.esc_z is not None else None
@@ -1835,6 +1921,186 @@ class FacetBW16HuffLinearMethod(LinearMethodBase):
 
 
 # ---------------------------------------------------------------------------
+# Low-VRAM Quantized lm_head (`GEOREFINE_FACET_LM_HEAD_QUANT=q8|q4`)
+# ---------------------------------------------------------------------------
+class FacetQuantizedLMHeadSlot(nn.Module):
+    """Per-group-64 quantized `lm_head` (`q8` INT8 or `q4` packed uint8) with chunked dequant-matmul.
+
+    Zero dense `(vocab_size, hidden_size)` BF16 peak allocation during both load-time quantization
+    and forward logits projection.
+    """
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        mode: str,
+        *,
+        group_size: int = LM_HEAD_QUANT_GROUP_SIZE,
+        chunk_rows: int = LM_HEAD_QUANT_CHUNK_ROWS,
+        device: torch.device | str | None = None,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        qmode = str(mode).strip().lower()
+        if qmode in ("int8", "q8"):
+            qmode = "q8"
+        elif qmode in ("int4", "q4"):
+            qmode = "q4"
+        else:
+            raise ValueError(f"Unsupported FacetQuantizedLMHeadSlot mode={mode!r}; expected 'q8' or 'q4'")
+        if weight.ndim != 2:
+            raise ValueError(f"lm_head weight must be 2-D, got shape {tuple(weight.shape)}")
+
+        V, H = int(weight.shape[0]), int(weight.shape[1])
+        if qmode == "q4" and (H % 2 != 0):
+            raise ValueError(f"q4 lm_head requires even hidden_size, got {H}")
+        g = int(group_size)
+        if g <= 0:
+            raise ValueError(f"group_size must be positive, got {g}")
+        if H % g != 0:
+            g = math.gcd(H, g)
+            if qmode == "q4" and (g % 2 != 0):
+                g = math.gcd(H, 2)
+        n_groups = H // g
+
+        self.mode = qmode
+        self.vocab_size = V
+        self.hidden_size = H
+        self.group_size = g
+        self.n_groups = n_groups
+        self.chunk_rows = max(1, int(chunk_rows))
+
+        dev = torch.device(device) if device is not None else weight.device
+        quant_chunk = 16384
+
+        with torch.no_grad():
+            if qmode == "q8":
+                q_weight_cpu = torch.empty((V, H), dtype=torch.int8, device="cpu")
+                scales_cpu = torch.empty((V, n_groups), dtype=torch.float16, device="cpu")
+                for r0 in range(0, V, quant_chunk):
+                    r1 = min(r0 + quant_chunk, V)
+                    blk = weight[r0:r1].detach().cpu().float().view(r1 - r0, n_groups, g)
+                    sc = (blk.abs().amax(dim=-1).clamp(min=1e-8) / 127.0).to(torch.float16)
+                    q = (blk / sc.float().unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8).reshape(r1 - r0, H)
+                    q_weight_cpu[r0:r1] = q
+                    scales_cpu[r0:r1] = sc
+                self.register_buffer("q_weight", q_weight_cpu.to(device=dev).contiguous(), persistent=True)
+                self.register_buffer("q_packed", None, persistent=False)
+                self.register_buffer("scales", scales_cpu.to(device=dev).contiguous(), persistent=True)
+                self.register_buffer("zeros", None, persistent=False)
+            else:
+                q_packed_cpu = torch.empty((V, H // 2), dtype=torch.uint8, device="cpu")
+                scales_cpu = torch.empty((V, n_groups), dtype=torch.float16, device="cpu")
+                zeros_cpu = torch.empty((V, n_groups), dtype=torch.float16, device="cpu")
+                for r0 in range(0, V, quant_chunk):
+                    r1 = min(r0 + quant_chunk, V)
+                    blk = weight[r0:r1].detach().cpu().float().view(r1 - r0, n_groups, g)
+                    wmin = blk.amin(dim=-1)
+                    wmax = blk.amax(dim=-1)
+                    sc = ((wmax - wmin).clamp(min=1e-8) / 15.0).to(torch.float16)
+                    zp = wmin.to(torch.float16)
+                    q_u8 = (
+                        ((blk - zp.float().unsqueeze(-1)) / sc.float().unsqueeze(-1))
+                        .round()
+                        .clamp(0, 15)
+                        .to(torch.uint8)
+                        .reshape(r1 - r0, H // 2, 2)
+                    )
+                    q_packed_cpu[r0:r1] = (q_u8[..., 0] & 0x0F) | ((q_u8[..., 1] & 0x0F) << 4)
+                    scales_cpu[r0:r1] = sc
+                    zeros_cpu[r0:r1] = zp
+                self.register_buffer("q_weight", None, persistent=False)
+                self.register_buffer("q_packed", q_packed_cpu.to(device=dev).contiguous(), persistent=True)
+                self.register_buffer("scales", scales_cpu.to(device=dev).contiguous(), persistent=True)
+                self.register_buffer("zeros", zeros_cpu.to(device=dev).contiguous(), persistent=True)
+
+            if bias is not None:
+                self.register_buffer("slot_bias", bias.detach().to(device=dev).contiguous(), persistent=True)
+            else:
+                self.register_buffer("slot_bias", None, persistent=False)
+
+    @classmethod
+    def estimate_resident_bytes(
+        cls,
+        vocab_size: int,
+        hidden_size: int,
+        mode: str,
+        group_size: int = LM_HEAD_QUANT_GROUP_SIZE,
+    ) -> int:
+        qmode = str(mode).strip().lower()
+        n_groups = int(hidden_size) // int(group_size)
+        if qmode in ("q8", "int8"):
+            return int(vocab_size) * int(hidden_size) * 1 + int(vocab_size) * n_groups * 2
+        if qmode in ("q4", "int4"):
+            return int(vocab_size) * (int(hidden_size) // 2) * 1 + 2 * int(vocab_size) * n_groups * 2
+        raise ValueError(f"Unsupported mode={mode!r}")
+
+    def resident_bytes(self) -> int:
+        total = 0
+        if self.q_weight is not None:
+            total += self.q_weight.nbytes
+        if self.q_packed is not None:
+            total += self.q_packed.nbytes
+        if self.scales is not None:
+            total += self.scales.nbytes
+        if self.zeros is not None:
+            total += self.zeros.nbytes
+        if self.slot_bias is not None:
+            total += self.slot_bias.nbytes
+        return int(total)
+
+    def forward(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+        dev = x.device
+        x_2d = x.reshape(-1, orig_shape[-1])
+        B = int(x_2d.shape[0])
+        work_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.float32
+        x_work = x_2d if x_2d.dtype == work_dtype else x_2d.to(work_dtype)
+        out_2d = torch.empty((B, self.vocab_size), dtype=work_dtype, device=dev)
+        eff_bias = bias if bias is not None else self.slot_bias
+        if B > 0:
+            for r0 in range(0, self.vocab_size, self.chunk_rows):
+                r1 = min(r0 + self.chunk_rows, self.vocab_size)
+                rows = r1 - r0
+                sc_c = self.scales[r0:r1].to(device=dev, dtype=work_dtype).unsqueeze(-1)
+                if self.mode == "q8":
+                    assert self.q_weight is not None
+                    w_chunk = (
+                        self.q_weight[r0:r1].to(device=dev, dtype=work_dtype).view(rows, self.n_groups, self.group_size)
+                        * sc_c
+                    ).reshape(rows, self.hidden_size)
+                else:
+                    assert self.q_packed is not None and self.zeros is not None
+                    pk = self.q_packed[r0:r1].to(device=dev)
+                    lo = (pk & 0x0F).to(work_dtype)
+                    hi = (pk >> 4).to(work_dtype)
+                    zp_c = self.zeros[r0:r1].to(device=dev, dtype=work_dtype).unsqueeze(-1)
+                    q_unp = torch.stack((lo, hi), dim=-1).view(rows, self.n_groups, self.group_size)
+                    w_chunk = (q_unp * sc_c + zp_c).reshape(rows, self.hidden_size)
+                b_chunk = eff_bias[r0:r1].to(device=dev, dtype=work_dtype) if eff_bias is not None else None
+                out_2d[:, r0:r1] = F.linear(x_work, w_chunk, b_chunk)
+        out = out_2d.reshape(*orig_shape[:-1], self.vocab_size)
+        return out if out.dtype == orig_dtype else out.to(orig_dtype)
+
+
+class FacetQuantizedLMHeadMethod:
+    """vLLM-compatible `quant_method` wrapper around `FacetQuantizedLMHeadSlot`."""
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        return None
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        slot: FacetQuantizedLMHeadSlot = layer._facet_lm_head_slot  # type: ignore[attr-defined]
+        return slot(x, bias=bias)
+
+
+# ---------------------------------------------------------------------------
 # vLLM QuantizationConfig (`georefine_facet_bw16`)
 # ---------------------------------------------------------------------------
 class GeoRefineFacetBW16VLLMConfig(QuantizationConfig):
@@ -2072,17 +2338,21 @@ def load_facet_glcu_weights_into_vllm_model(
     dense_loaded = 0
     skipped_uninstantiated = 0
     cpu_embed_offloaded = False
+    lm_head_quant_mode = _get_lm_head_quant_mode()
+    lm_head_resident_bytes = 0
 
     # Optional opt-in CPU-pinned embedding offload (default-OFF) to free ~2.37 GiB VRAM on 24 GiB cards
     # BEFORE streaming the 400 BW16 matrices. Stored off-parameter (`_cpu_embed_weight`) so vLLM's
     # `device_loading_context` never copies the 2.37 GiB table back onto GPU during post-load processing.
     cpu_embed_mods: dict[str, nn.Module] = {}
-    if os.environ.get("GEOREFINE_FACET_CPU_EMBED", "0").strip().lower() in ("1", "true", "yes"):
+    if _env_flag("GEOREFINE_FACET_CPU_EMBED"):
         for mname, mod in named_mods.items():
             if mname.endswith("embed_tokens") and hasattr(mod, "weight") and isinstance(mod.weight, nn.Parameter):
                 if mod.weight.numel() > 0:
                     with torch.no_grad():
-                        w_cpu = torch.empty(mod.weight.shape, dtype=mod.weight.dtype, device="cpu").pin_memory()
+                        w_cpu = torch.empty(mod.weight.shape, dtype=mod.weight.dtype, device="cpu")
+                        if target_dev.type == "cuda" and torch.cuda.is_available():
+                            w_cpu = w_cpu.pin_memory()
                         mod._cpu_embed_weight = w_cpu  # type: ignore[attr-defined]
                         mod.weight = nn.Parameter(torch.empty(0, dtype=mod.weight.dtype, device="cpu"), requires_grad=False)
 
@@ -2124,15 +2394,41 @@ def load_facet_glcu_weights_into_vllm_model(
                         )
 
                     mod.forward = _cpu_embed_forward  # type: ignore[method-assign]
+                    mod.resident_bytes = lambda: 0  # type: ignore[attr-defined]
                     cpu_embed_mods[mname] = mod
                     cpu_embed_offloaded = True
         if cpu_embed_offloaded and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    # Optional opt-in per-row INT8 lm_head (default-OFF) to free ~1.18 GiB VRAM & 2x faster logits.
+    # Optional opt-in per-group-64 quantized lm_head (`GEOREFINE_FACET_LM_HEAD_QUANT=q8|q4`, default-OFF)
+    # Works on all devices (CUDA, MPS, CPU) with chunked dequant-matmul (zero dense BF16 peak allocation).
+    quant_lm_head_mods: dict[str, nn.Module] = {}
+    if lm_head_quant_mode in ("q8", "q4"):
+        for mname, mod in named_mods.items():
+            if mname.endswith("lm_head") and hasattr(mod, "weight") and isinstance(mod.weight, nn.Parameter):
+                if mod.weight.numel() > 0:
+                    with torch.no_grad():
+                        mod.weight = nn.Parameter(
+                            torch.empty(0, dtype=mod.weight.dtype, device="cpu"), requires_grad=False
+                        )
+                    mod.quant_method = FacetQuantizedLMHeadMethod()  # type: ignore[assignment]
+
+                    def _quant_lm_head_forward(
+                        x: torch.Tensor, _m: nn.Module = mod
+                    ) -> torch.Tensor:
+                        bias = getattr(_m, "bias", None)
+                        return _m._facet_lm_head_slot(x, bias=bias)  # type: ignore[attr-defined]
+
+                    mod.forward = _quant_lm_head_forward  # type: ignore[method-assign]
+                    quant_lm_head_mods[mname] = mod
+        if quant_lm_head_mods and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Optional opt-in per-row INT8 lm_head (legacy CUDA fast path, default-OFF)
     int8_lm_head_mods: dict[str, nn.Module] = {}
     if (
-        target_dev.type == "cuda"
+        not quant_lm_head_mods
+        and target_dev.type == "cuda"
         and os.environ.get("GEOREFINE_FACET_INT8_LM_HEAD", "0").strip().lower() in ("1", "true", "yes")
         and load_glc_uni_cuda_lib() is not None
         and hasattr(load_glc_uni_cuda_lib(), "glc_uni_gpu_launch_int8_rowwise_bf16_gemv")
@@ -2268,7 +2564,7 @@ def load_facet_glcu_weights_into_vllm_model(
         has_mtp = any(k.startswith(("mtp.", "model.mtp.")) for k in named_mods)
 
         def _iter_torch_weights():
-            nonlocal dense_loaded, skipped_uninstantiated
+            nonlocal dense_loaded, skipped_uninstantiated, lm_head_resident_bytes
             for tn in sorted(torch_tensor_names):
                 if (tn.startswith("model.visual.") or tn.startswith("visual.")) and not has_visual:
                     skipped_uninstantiated += 1
@@ -2282,6 +2578,19 @@ def load_facet_glcu_weights_into_vllm_model(
                     for _em in cpu_embed_mods.values():
                         with torch.no_grad():
                             _em._cpu_embed_weight.copy_(t.to(dtype=_em._cpu_embed_weight.dtype))  # type: ignore[attr-defined]
+                    continue
+                if quant_lm_head_mods and tn.endswith("lm_head.weight"):
+                    slot = FacetQuantizedLMHeadSlot(t, mode=lm_head_quant_mode, device=target_dev)
+                    lm_head_resident_bytes += slot.resident_bytes()
+                    for _lm in quant_lm_head_mods.values():
+                        _lm._facet_lm_head_slot = slot  # type: ignore[attr-defined]
+                        _lm.resident_bytes = slot.resident_bytes  # type: ignore[attr-defined]
+                    print(
+                        f"[GeoRefineFacetGLCU] quantized {tn} ({slot.vocab_size}x{slot.hidden_size}) -> "
+                        f"per-group-{slot.group_size} {slot.mode.upper()} "
+                        f"({slot.resident_bytes() / (1024**3):.2f} GiB VRAM)",
+                        flush=True,
+                    )
                     continue
                 if int8_lm_head_mods and tn.endswith("lm_head.weight"):
                     V, H = int(t.shape[0]), int(t.shape[1])
@@ -2343,6 +2652,10 @@ def load_facet_glcu_weights_into_vllm_model(
         "dense_loaded": dense_loaded,
         "skipped_uninstantiated": skipped_uninstantiated,
         "device": str(target_dev),
+        "cpu_embed_offloaded": cpu_embed_offloaded,
+        "lm_head_quant_mode": lm_head_quant_mode,
+        "lm_head_resident_bytes": lm_head_resident_bytes,
+        "scales_f16": _env_flag("GEOREFINE_FACET_SCALES_F16"),
     }
 
 
@@ -2385,11 +2698,12 @@ class GeoRefineFacetGLCUModelLoader(BaseModelLoader):
             raise FileNotFoundError(f"Expected local .glcu directory with {GLC_UNI_INDEX_FILENAME}: {ref}")
 
     def create_model(self, vllm_config: Any, model_config: Any, prefix: str = "") -> nn.Module:
-        use_cpu_embed = os.environ.get("GEOREFINE_FACET_CPU_EMBED", "0").strip().lower() in ("1", "true", "yes")
-        use_int8_lm_head = os.environ.get("GEOREFINE_FACET_INT8_LM_HEAD", "0").strip().lower() in ("1", "true", "yes")
-        if use_cpu_embed or use_int8_lm_head:
+        use_cpu_embed = _env_flag("GEOREFINE_FACET_CPU_EMBED")
+        use_int8_lm_head = _env_flag("GEOREFINE_FACET_INT8_LM_HEAD")
+        use_quant_lm_head = _get_lm_head_quant_mode() != "none"
+        if use_cpu_embed or use_int8_lm_head or use_quant_lm_head:
             # Prevent VocabParallelEmbedding and/or ParallelLMHead from allocating
-            # 2.37 GiB BF16 on GPU before CPU-pinned UVA offload / INT8 lm_head binds.
+            # 2.37 GiB BF16 on GPU before CPU-pinned UVA offload / quantized lm_head binds.
             try:
                 vpe_mod = importlib.import_module("vllm.model_executor.layers.vocab_parallel_embedding")
                 uem_cls = getattr(vpe_mod, "UnquantizedEmbeddingMethod", None)
@@ -2403,7 +2717,8 @@ class GeoRefineFacetGLCUModelLoader(BaseModelLoader):
                 def _cpu_embed_create_weights(self_m: Any, layer: Any, *args: Any, **kwargs: Any) -> Any:
                     lname = type(layer).__name__
                     if (use_cpu_embed and lname == "VocabParallelEmbedding") or (
-                        (use_int8_lm_head or (use_cpu_embed and is_mtp_arch)) and lname == "ParallelLMHead"
+                        (use_int8_lm_head or use_quant_lm_head or (use_cpu_embed and is_mtp_arch))
+                        and lname == "ParallelLMHead"
                     ):
                         with torch.device("cpu"):
                             return orig_cw(self_m, layer, *args, **kwargs)
@@ -2508,6 +2823,8 @@ __all__ = [
     "GLCUniArchiveReader",
     "FacetBW16HuffLinearMethod",
     "FacetBW16HuffSlot",
+    "FacetQuantizedLMHeadMethod",
+    "FacetQuantizedLMHeadSlot",
     "GeoRefineFacetBW16VLLMConfig",
     "GeoRefineFacetGLCUModelLoader",
     "RM14_MASKS_U16",
