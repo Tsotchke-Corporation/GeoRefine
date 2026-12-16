@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "3.8.0"
 
 from georefine_runtime.hf_quantizer import (
     GeoRefineHfQuantizationConfig,
@@ -16,11 +16,28 @@ from georefine_runtime.mlx_adapter import (
     E4M8Linear,
     convert_mlx_model_to_georefine,
 )
+from georefine_runtime.qwen4_facet_torch import (
+    FacetBW16Linear,
+    FacetBW16MoE,
+    MmapQ8PLEEmbeddingTorch,
+    detect_facet_repo_format,
+    load_facet_model,
+    load_facet_safetensors_weights_into_model,
+    pack_bw16_pack6_torch,
+    unpack_bw16_pack6_to_tensor,
+)
 from georefine_runtime.sglang_adapter import (
     GeoRefineClearE4M8SGLangConfig,
     GeoRefineFacetBW16SGLangConfig,
     GeoRefineSGLangQuantConfig,
     register_sglang_quantization,
+)
+from georefine_runtime.vllm_facet_bw16_plugin import (
+    FacetQuantizedLMHeadMethod,
+    FacetQuantizedLMHeadSlot,
+    GeoRefineFacetBW16VLLMConfig,
+    GeoRefineFacetGLCUModelLoader,
+    GeoRefineFacetModelLoader,
 )
 from georefine_runtime.vllm_plugin import (
     CLEAR_E4M8_QUANT_NAME,
@@ -44,17 +61,30 @@ __all__ = [
     "CLEAR_E4M8_QUANT_NAME",
     "E4M8Linear",
     "FACET_BW16_QUANT_NAME",
+    "FacetBW16Linear",
+    "FacetBW16MoE",
+    "FacetQuantizedLMHeadMethod",
+    "FacetQuantizedLMHeadSlot",
     "GeoRefineClearE4M8SGLangConfig",
     "GeoRefineClearE4M8VLLMConfig",
     "GeoRefineFacetBW16SGLangConfig",
+    "GeoRefineFacetBW16VLLMConfig",
+    "GeoRefineFacetGLCUModelLoader",
+    "GeoRefineFacetModelLoader",
     "GeoRefineHfQuantizationConfig",
     "GeoRefineHfQuantizer",
     "GeoRefineLinearTorch",
     "GeoRefineSGLangQuantConfig",
+    "MmapQ8PLEEmbeddingTorch",
     "__version__",
     "convert_mlx_model_to_georefine",
+    "detect_facet_repo_format",
+    "load_facet_model",
+    "load_facet_safetensors_weights_into_model",
+    "pack_bw16_pack6_torch",
     "register_all",
     "register_hf_quantizer",
     "register_sglang_quantization",
     "register_vllm_plugins",
+    "unpack_bw16_pack6_to_tensor",
 ]

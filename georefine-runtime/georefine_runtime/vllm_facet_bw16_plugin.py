@@ -54,7 +54,9 @@ import torch.nn.functional as F
 # Constants
 # ---------------------------------------------------------------------------
 FACET_BW16_QUANT_NAME = "georefine_facet_bw16"
+FACET_QUANT_NAME = "georefine_facet"
 FACET_GLCU_LOAD_FORMAT = "georefine_facet_glcu"
+FACET_LOAD_FORMAT = "georefine_facet"
 GLC_UNI_INDEX_FILENAME = "glc_uni_index.json"
 GLC_UNI_MAGIC = b"GLC-UNI1"
 BW16_COVOL = float(2.0 ** 0.75)  # Barnes-Wall Lambda_16 covolume^(1/16) = 2^(12/16)
@@ -2660,7 +2662,7 @@ def load_facet_glcu_weights_into_vllm_model(
 
 
 class GeoRefineFacetGLCUModelLoader(BaseModelLoader):
-    """Native vLLM `BaseModelLoader` for `GLC-UNI1` (`.glcu`) Selenite-Facet archives."""
+    """Native vLLM `BaseModelLoader` for BOTH `.glcu` and `safetensors + BW16-Pack6 + PLE` Facet checkpoints."""
 
     LOAD_FORMAT: str = FACET_GLCU_LOAD_FORMAT
 
@@ -2668,6 +2670,7 @@ class GeoRefineFacetGLCUModelLoader(BaseModelLoader):
         super().__init__(load_config)
         self.device = device
         self.last_load_receipt: dict[str, Any] | None = None
+        self._resolved_local_dir: Path | None = None
 
     @staticmethod
     def _extract_model_ref(model_path_or_config: Any) -> str | None:
@@ -2682,20 +2685,58 @@ class GeoRefineFacetGLCUModelLoader(BaseModelLoader):
         return os.fspath(val) if isinstance(val, (str, os.PathLike)) else None
 
     @classmethod
-    def is_facet_glcu_model(cls, model_path_or_config: Any) -> bool:
+    def detect_format(cls, model_path_or_config: Any) -> str | None:
         ref = cls._extract_model_ref(model_path_or_config)
         if not ref:
-            return False
+            return None
         p = Path(ref)
-        return p.is_dir() and (p / GLC_UNI_INDEX_FILENAME).is_file()
+        if not p.is_dir():
+            return None
+        if (p / GLC_UNI_INDEX_FILENAME).is_file():
+            return "glcu"
+        try:
+            from georefine_runtime.qwen4_facet_torch import detect_facet_repo_format
 
-    def download_model(self, model_config: Any) -> None:
+            return detect_facet_repo_format(p)
+        except ImportError:
+            return None
+
+    @classmethod
+    def is_facet_glcu_model(cls, model_path_or_config: Any) -> bool:
+        return cls.detect_format(model_path_or_config) is not None
+
+    @classmethod
+    def is_facet_model(cls, model_path_or_config: Any) -> bool:
+        return cls.detect_format(model_path_or_config) is not None
+
+    def _resolve_model_dir(self, model_config: Any) -> Path:
+        if self._resolved_local_dir is not None and self._resolved_local_dir.is_dir():
+            return self._resolved_local_dir
         ref = self._extract_model_ref(model_config)
         if not ref:
             raise ValueError("GeoRefineFacetGLCUModelLoader requires model_config.model")
         p = Path(ref)
-        if not (p.is_dir() and (p / GLC_UNI_INDEX_FILENAME).is_file()):
-            raise FileNotFoundError(f"Expected local .glcu directory with {GLC_UNI_INDEX_FILENAME}: {ref}")
+        if p.is_dir():
+            self._resolved_local_dir = p
+            return p
+        try:
+            from huggingface_hub import snapshot_download
+
+            downloaded = Path(snapshot_download(repo_id=ref))
+            self._resolved_local_dir = downloaded
+            return downloaded
+        except ImportError as exc:
+            raise FileNotFoundError(
+                f"Expected local Selenite-Facet directory (.glcu or safetensors+BW16-Pack6): {ref}"
+            ) from exc
+
+    def download_model(self, model_config: Any) -> None:
+        p = self._resolve_model_dir(model_config)
+        if self.detect_format(p) is None:
+            raise FileNotFoundError(
+                f"Directory {p} is neither a .glcu archive ({GLC_UNI_INDEX_FILENAME}) "
+                f"nor a BW16-Pack6 safetensors Facet checkpoint"
+            )
 
     def create_model(self, vllm_config: Any, model_config: Any, prefix: str = "") -> nn.Module:
         use_cpu_embed = _env_flag("GEOREFINE_FACET_CPU_EMBED")
@@ -2732,45 +2773,58 @@ class GeoRefineFacetGLCUModelLoader(BaseModelLoader):
         return super().create_model(vllm_config, model_config, prefix=prefix)
 
     def load_weights(self, model: nn.Module, model_config: Any) -> None:
-        ref = self._extract_model_ref(model_config)
-        if not ref:
-            raise ValueError("GeoRefineFacetGLCUModelLoader.load_weights requires model_config.model")
+        p = self._resolve_model_dir(model_config)
+        fmt = self.detect_format(p)
+        if fmt == "safetensors_bw16_pack6":
+            from georefine_runtime.qwen4_facet_torch import (
+                load_facet_safetensors_weights_into_model,
+            )
+
+            self.last_load_receipt = load_facet_safetensors_weights_into_model(
+                model,
+                p,
+                device=self.device,
+            )
+            return
         self.last_load_receipt = load_facet_glcu_weights_into_vllm_model(
             model,
-            ref,
+            p,
             device=self.device,
             verify_manifest=True,
             verify_tensor_sha256=False,
         )
 
 
+GeoRefineFacetModelLoader = GeoRefineFacetGLCUModelLoader
+
+
 def register_facet_bw16_vllm_plugin() -> dict[str, Any]:
-    """Idempotently register `georefine_facet_bw16` quantization config and `georefine_facet_glcu` loader in vLLM."""
+    """Idempotently register `georefine_facet_bw16` / `georefine_facet` quant configs and loaders in vLLM."""
     registered: dict[str, Any] = {}
     try:
         qmod = importlib.import_module("vllm.model_executor.layers.quantization")
     except ImportError:
         return registered
 
-    name = GeoRefineFacetBW16VLLMConfig.get_name()
     register_fn = getattr(qmod, "register_quantization_config", None)
     q_methods = getattr(qmod, "QUANTIZATION_METHODS", None)
     custom_methods = getattr(qmod, "_CUSTOM_QUANTIZATION_METHODS", None)
 
-    if callable(register_fn):
-        existing = None
-        if isinstance(custom_methods, dict) and name in custom_methods:
-            existing = custom_methods[name]
-        elif isinstance(q_methods, dict) and name in q_methods:
-            existing = q_methods[name]
-        if existing is None:
-            register_fn(name)(GeoRefineFacetBW16VLLMConfig)
-        elif existing is not GeoRefineFacetBW16VLLMConfig:
-            raise ValueError(f"Quantization plugin collision for {name!r}: {existing!r}")
-        registered[name] = GeoRefineFacetBW16VLLMConfig
-    elif isinstance(q_methods, dict):
-        q_methods[name] = GeoRefineFacetBW16VLLMConfig
-        registered[name] = GeoRefineFacetBW16VLLMConfig
+    for qname in (GeoRefineFacetBW16VLLMConfig.get_name(), FACET_QUANT_NAME):
+        if callable(register_fn):
+            existing = None
+            if isinstance(custom_methods, dict) and qname in custom_methods:
+                existing = custom_methods[qname]
+            elif isinstance(q_methods, dict) and qname in q_methods:
+                existing = q_methods[qname]
+            if existing is None:
+                register_fn(qname)(GeoRefineFacetBW16VLLMConfig)
+            elif existing is not GeoRefineFacetBW16VLLMConfig:
+                raise ValueError(f"Quantization plugin collision for {qname!r}: {existing!r}")
+            registered[qname] = GeoRefineFacetBW16VLLMConfig
+        elif isinstance(q_methods, dict):
+            q_methods[qname] = GeoRefineFacetBW16VLLMConfig
+            registered[qname] = GeoRefineFacetBW16VLLMConfig
 
     try:
         ml_mod = importlib.import_module("vllm.model_executor.model_loader")
@@ -2779,11 +2833,12 @@ def register_facet_bw16_vllm_plugin() -> dict[str, Any]:
 
     loader_register_fn = getattr(ml_mod, "register_model_loader", None)
     if callable(loader_register_fn):
-        try:
-            loader_register_fn(FACET_GLCU_LOAD_FORMAT)(GeoRefineFacetGLCUModelLoader)
-        except ValueError:
-            pass
-        registered[FACET_GLCU_LOAD_FORMAT] = GeoRefineFacetGLCUModelLoader
+        for lfmt in (FACET_GLCU_LOAD_FORMAT, FACET_LOAD_FORMAT):
+            try:
+                loader_register_fn(lfmt)(GeoRefineFacetGLCUModelLoader)
+            except ValueError:
+                pass
+            registered[lfmt] = GeoRefineFacetGLCUModelLoader
 
     orig_get_loader = getattr(ml_mod, "get_model_loader", None)
     if callable(orig_get_loader) and not getattr(orig_get_loader, "_georefine_facet_wrapped", False):
@@ -2791,19 +2846,20 @@ def register_facet_bw16_vllm_plugin() -> dict[str, Any]:
         @functools.wraps(orig_get_loader)
         def _facet_get_model_loader(load_config: Any, *args: Any, **kwargs: Any) -> Any:
             fmt = str(getattr(load_config, "load_format", "") or "").strip().lower()
-            if fmt == FACET_GLCU_LOAD_FORMAT:
+            if fmt in (FACET_GLCU_LOAD_FORMAT, FACET_LOAD_FORMAT):
                 return GeoRefineFacetGLCUModelLoader(load_config)
             if fmt in ("", "auto", "georefine_packed"):
                 mc = kwargs.get("model_config") or (args[0] if args else None)
                 if mc is None:
                     mc = getattr(load_config, "model_config", None) or getattr(load_config, "model", None)
-                if mc is not None and GeoRefineFacetGLCUModelLoader.is_facet_glcu_model(mc):
+                if mc is not None and GeoRefineFacetGLCUModelLoader.is_facet_model(mc):
                     return GeoRefineFacetGLCUModelLoader(load_config)
             return orig_get_loader(load_config, *args, **kwargs)
 
         _facet_get_model_loader._georefine_facet_wrapped = True  # type: ignore[attr-defined]
         ml_mod.get_model_loader = _facet_get_model_loader
         registered[FACET_GLCU_LOAD_FORMAT] = GeoRefineFacetGLCUModelLoader
+        registered[FACET_LOAD_FORMAT] = GeoRefineFacetGLCUModelLoader
 
     return registered
 

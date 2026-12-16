@@ -66,10 +66,13 @@ def test_pyproject_toml_schema_and_vllm_entry_points():
 
     assert data["build-system"]["build-backend"] == "setuptools.build_meta"
     assert data["project"]["name"] == "georefine-runtime"
-    assert data["project"]["version"] == "0.1.0"
-    assert georefine_runtime.__version__ == "0.1.0"
+    assert data["project"]["version"] == "3.8.0"
+    assert georefine_runtime.__version__ == "3.8.0"
+
+    assert data["project"]["scripts"]["georefine-serve"] == "georefine_runtime.serve_cli:main"
 
     vllm_eps = data["project"]["entry-points"]["vllm.general_plugins"]
+    assert vllm_eps["georefine_facet"] == "georefine_runtime.vllm_plugin:register"
     assert vllm_eps["georefine_facet_bw16"] == "georefine_runtime.vllm_plugin:register"
     assert vllm_eps["georefine_clear_e4m8"] == "georefine_runtime.vllm_plugin:register"
 
@@ -102,7 +105,7 @@ def test_build_real_wheel_and_verify_contents():
                 shutil.rmtree(artifact_dir)
     assert proc.returncode == 0, f"pip wheel failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    wheels = sorted(WHEEL_OUT_DIR.glob("georefine_runtime-0.1.0-*.whl"))
+    wheels = sorted(WHEEL_OUT_DIR.glob("georefine_runtime-3.8.0-*.whl"))
     assert len(wheels) == 1, f"Expected 1 wheel in {WHEEL_OUT_DIR}, found {wheels}"
     whl_path = wheels[0]
 
@@ -111,6 +114,9 @@ def test_build_real_wheel_and_verify_contents():
         expected_modules = {
             "georefine_runtime/__init__.py",
             "georefine_runtime/vllm_plugin.py",
+            "georefine_runtime/vllm_facet_bw16_plugin.py",
+            "georefine_runtime/qwen4_facet_torch.py",
+            "georefine_runtime/serve_cli.py",
             "georefine_runtime/sglang_adapter.py",
             "georefine_runtime/mlx_adapter.py",
             "georefine_runtime/hf_quantizer.py",
@@ -123,7 +129,10 @@ def test_build_real_wheel_and_verify_contents():
 
     parser = configparser.ConfigParser()
     parser.read_string(ep_text)
+    assert parser.has_section("console_scripts")
+    assert parser.get("console_scripts", "georefine-serve") == "georefine_runtime.serve_cli:main"
     assert parser.has_section("vllm.general_plugins")
+    assert parser.get("vllm.general_plugins", "georefine_facet") == "georefine_runtime.vllm_plugin:register"
     assert parser.get("vllm.general_plugins", "georefine_facet_bw16") == "georefine_runtime.vllm_plugin:register"
     assert parser.get("vllm.general_plugins", "georefine_clear_e4m8") == "georefine_runtime.vllm_plugin:register"
 
