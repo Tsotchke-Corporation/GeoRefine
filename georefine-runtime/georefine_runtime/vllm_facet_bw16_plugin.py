@@ -257,47 +257,67 @@ except ImportError:
                 raise NotImplementedError
 
 
-try:  # pragma: no cover - optional vLLM FusedMoE imports (vLLM 0.8–0.36+)
-    from vllm.model_executor.layers.fused_moe.layer import (
-        FusedMoE as _VLLMFusedMoE,
-        FusedMoEMethodBase,
-    )
+_VLLMFusedMoE: Any = None
+_VLLMRoutedExperts: Any = None
+FusedMoEMethodBase: Any = None
+VLLM_FUSED_MOE_AVAILABLE = False
 
-    VLLM_FUSED_MOE_AVAILABLE = True
-except ImportError:
-    try:  # pragma: no cover - alternate vLLM FusedMoE path
-        from vllm.model_executor.layers.fused_moe import (  # type: ignore[no-redef]
-            FusedMoE as _VLLMFusedMoE,
-            FusedMoEMethodBase,
-        )
-
-        VLLM_FUSED_MOE_AVAILABLE = True
+for _mod_name in (
+    "vllm.model_executor.layers.fused_moe.fused_moe_method_base",
+    "vllm.model_executor.layers.fused_moe.layer",
+    "vllm.model_executor.layers.fused_moe",
+):
+    try:  # pragma: no cover - optional vLLM FusedMoEMethodBase across vLLM 0.8-0.36+
+        _m = __import__(_mod_name, fromlist=["FusedMoEMethodBase"])
+        if hasattr(_m, "FusedMoEMethodBase"):
+            FusedMoEMethodBase = getattr(_m, "FusedMoEMethodBase")
+            VLLM_FUSED_MOE_AVAILABLE = True
+            break
     except ImportError:
-        VLLM_FUSED_MOE_AVAILABLE = False
-        _VLLMFusedMoE = None  # type: ignore[assignment]
+        continue
 
-        class FusedMoEMethodBase(QuantizeMethodBase):  # type: ignore[no-redef]
-            def __init__(self, moe: Any = None) -> None:
-                self.moe = moe
+for _mod_name in (
+    "vllm.model_executor.layers.fused_moe.layer",
+    "vllm.model_executor.layers.fused_moe",
+):
+    try:  # pragma: no cover
+        _m = __import__(_mod_name, fromlist=["FusedMoE"])
+        if hasattr(_m, "FusedMoE"):
+            _VLLMFusedMoE = getattr(_m, "FusedMoE")
+            break
+    except ImportError:
+        continue
 
-            def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
-                return None
+try:  # pragma: no cover - vLLM 0.36 nightly RoutedExperts (FusedMoEFactory)
+    from vllm.model_executor.layers.fused_moe.routed_experts import (
+        RoutedExperts as _VLLMRoutedExperts,
+    )
+except ImportError:
+    _VLLMRoutedExperts = None
 
-            @abstractmethod
-            def create_weights(
-                self,
-                layer: nn.Module,
-                num_experts: int,
-                hidden_size: int,
-                intermediate_size_per_partition: int,
-                params_dtype: torch.dtype,
-                **extra_weight_attrs: Any,
-            ) -> None:
-                raise NotImplementedError
+if FusedMoEMethodBase is None:
+    class FusedMoEMethodBase(QuantizeMethodBase):  # type: ignore[no-redef]
+        def __init__(self, moe: Any = None) -> None:
+            self.moe = moe
 
-            @abstractmethod
-            def apply(self, layer: nn.Module, x: torch.Tensor, router_logits: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-                raise NotImplementedError
+        def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
+            return None
+
+        @abstractmethod
+        def create_weights(
+            self,
+            layer: nn.Module,
+            num_experts: int,
+            hidden_size: int,
+            intermediate_size_per_partition: int,
+            params_dtype: torch.dtype,
+            **extra_weight_attrs: Any,
+        ) -> None:
+            raise NotImplementedError
+
+        @abstractmethod
+        def apply(self, layer: nn.Module, x: torch.Tensor, router_logits: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            raise NotImplementedError
 
 
 try:  # pragma: no cover - optional vLLM SharedFusedMoE (vLLM 0.11+ / 0.36 nightly)
@@ -317,6 +337,7 @@ _FUSED_MOE_CLASS_NAMES: frozenset[str] = frozenset(
     {
         "FusedMoE",
         "SharedFusedMoE",
+        "RoutedExperts",
         "Qwen4MoeExperts",
         "Qwen3MoeExperts",
         "Qwen3_5MoeExperts",
@@ -325,10 +346,12 @@ _FUSED_MOE_CLASS_NAMES: frozenset[str] = frozenset(
 
 
 def _is_fused_moe_layer(layer: nn.Module) -> bool:
-    """Return True if `layer` is a vLLM `FusedMoE` / `SharedFusedMoE` or Qwen MoE experts container."""
+    """Return True if `layer` is a vLLM `FusedMoE` / `SharedFusedMoE` / `RoutedExperts` or Qwen MoE experts container."""
     if _VLLMFusedMoE is not None and isinstance(layer, _VLLMFusedMoE):
         return True
     if _VLLMSharedFusedMoE is not None and isinstance(layer, _VLLMSharedFusedMoE):
+        return True
+    if _VLLMRoutedExperts is not None and isinstance(layer, _VLLMRoutedExperts):
         return True
     for cls in type(layer).__mro__:
         cname = cls.__name__
@@ -2318,8 +2341,8 @@ class FacetBW16FusedMoEMethod(FusedMoEMethodBase):
         self,
         layer: nn.Module,
         x: torch.Tensor,
-        router_logits: torch.Tensor,
-        top_k: int,
+        router_logits: torch.Tensor | None = None,
+        top_k: int | None = None,
         renormalize: bool = True,
         use_grouped_topk: bool = False,
         topk_group: int | None = None,
@@ -2331,6 +2354,10 @@ class FacetBW16FusedMoEMethod(FusedMoEMethodBase):
         e_score_correction_bias: torch.Tensor | None = None,
         apply_router_weight_on_input: bool = False,
         activation: str = "silu",
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        shared_experts: Any = None,
+        shared_experts_input: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         del use_grouped_topk, topk_group, num_expert_group, global_num_experts, apply_router_weight_on_input, activation, kwargs
@@ -2340,27 +2367,33 @@ class FacetBW16FusedMoEMethod(FusedMoEMethodBase):
                 f"FacetBW16FusedMoEMethod layer {self.prefix!r} has no bound BW16-Pack6 experts"
             )
 
-        if callable(custom_routing_function):
-            topk_weights, topk_ids = custom_routing_function(
-                hidden_states=x,
-                gating_output=router_logits,
-                topk=top_k,
-                renormalize=renormalize,
-            )
-        else:
-            logits_f32 = router_logits.float()
-            if scoring_func == "sigmoid":
-                scores = torch.sigmoid(logits_f32)
+        if topk_weights is None or topk_ids is None:
+            if router_logits is None:
+                raise RuntimeError(
+                    f"FacetBW16FusedMoEMethod layer {self.prefix!r} requires router_logits or (topk_weights, topk_ids)"
+                )
+            eff_top_k = int(top_k if top_k is not None else getattr(experts_mod, "top_k", 8))
+            if callable(custom_routing_function):
+                topk_weights, topk_ids = custom_routing_function(
+                    hidden_states=x,
+                    gating_output=router_logits,
+                    topk=eff_top_k,
+                    renormalize=renormalize,
+                )
             else:
-                scores = F.softmax(logits_f32, dim=-1)
-            if e_score_correction_bias is not None:
-                sel_scores = scores + e_score_correction_bias.to(device=scores.device, dtype=torch.float32)
-                _, topk_ids = torch.topk(sel_scores, k=int(top_k), dim=-1)
-                topk_weights = scores.gather(dim=-1, index=topk_ids)
-            else:
-                topk_weights, topk_ids = torch.topk(scores, k=int(top_k), dim=-1)
-            if renormalize:
-                topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+                logits_f32 = router_logits.float()
+                if scoring_func == "sigmoid":
+                    scores = torch.sigmoid(logits_f32)
+                else:
+                    scores = F.softmax(logits_f32, dim=-1)
+                if e_score_correction_bias is not None:
+                    sel_scores = scores + e_score_correction_bias.to(device=scores.device, dtype=torch.float32)
+                    _, topk_ids = torch.topk(sel_scores, k=eff_top_k, dim=-1)
+                    topk_weights = scores.gather(dim=-1, index=topk_ids)
+                else:
+                    topk_weights, topk_ids = torch.topk(scores, k=eff_top_k, dim=-1)
+                if renormalize:
+                    topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
         if expert_map is not None:
             mapped = expert_map[topk_ids]
@@ -2368,15 +2401,21 @@ class FacetBW16FusedMoEMethod(FusedMoEMethodBase):
             topk_weights = torch.where(valid, topk_weights, torch.zeros_like(topk_weights))
             topk_ids = torch.where(valid, mapped, torch.zeros_like(mapped))
 
-        return experts_mod.forward_with_routing(x, topk_weights, topk_ids)
+        out = experts_mod.forward_with_routing(x, topk_weights, topk_ids)
+        if callable(shared_experts):
+            shared_in = shared_experts_input if shared_experts_input is not None else x
+            out = out + shared_experts(shared_in)
+        return out
 
     def apply_monolithic(
         self,
         layer: nn.Module,
         x: torch.Tensor,
         router_logits: torch.Tensor,
+        input_ids: Any = None,
         **kwargs: Any,
     ) -> torch.Tensor:
+        del input_ids
         top_k = int(kwargs.pop("top_k", getattr(getattr(layer, "_facet_bw16_experts", None), "top_k", 8)))
         return self.apply(layer, x, router_logits, top_k=top_k, **kwargs)
 
