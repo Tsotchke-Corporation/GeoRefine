@@ -179,6 +179,18 @@ class MmapQ8PLEEmbeddingTorch(nn.Module):
     resident bytes at exactly `0`.
     """
 
+    supports_prefetch: bool = False
+
+    def dequantize(
+        self,
+        x: torch.Tensor,
+        dtype: torch.dtype | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        del args, kwargs
+        return x.to(dtype=dtype) if dtype is not None and x.dtype != dtype else x
+
     def __init__(
         self,
         ple_file: str | Path,
