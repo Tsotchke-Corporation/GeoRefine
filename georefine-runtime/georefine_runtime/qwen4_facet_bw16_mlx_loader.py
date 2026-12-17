@@ -11,10 +11,12 @@ Loads a certified Selenite-Qwen4-35B-A3B-Facet checkpoint (Original or Abliterat
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import mmap
 import struct
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -43,7 +45,16 @@ class MmapQ8PLEEmbedding(nn.Module):
     of Unified Memory (`0.0 GiB` RAM resident).
     """
 
-    def __init__(self, ple_file: str | Path, tensor_name: str, num_rows: int, dims: int) -> None:
+    def __init__(
+        self,
+        ple_file: str | Path,
+        tensor_name: str,
+        num_rows: int,
+        dims: int,
+        *,
+        q8_offset: Optional[int] = None,
+        scale_offset: Optional[int] = None,
+    ) -> None:
         super().__init__()
         self._fpath = str(ple_file)
         self._tensor_name = tensor_name
@@ -51,11 +62,15 @@ class MmapQ8PLEEmbedding(nn.Module):
         self._dims = int(dims)
         self._fh = open(self._fpath, "rb")
         self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
-        data_start, hdr = _parse_safetensors_header(self._fpath)
-        q8_key = f"{tensor_name}.q8"
-        sc_key = f"{tensor_name}.scale"
-        self._q8_base = data_start + int(hdr[q8_key]["data_offsets"][0])
-        self._sc_base = data_start + int(hdr[sc_key]["data_offsets"][0])
+        if q8_offset is not None and scale_offset is not None:
+            self._q8_base = int(q8_offset)
+            self._sc_base = int(scale_offset)
+        else:
+            data_start, hdr = _parse_safetensors_header(self._fpath)
+            q8_key = f"{tensor_name}.q8"
+            sc_key = f"{tensor_name}.scale"
+            self._q8_base = data_start + int(hdr[q8_key]["data_offsets"][0])
+            self._sc_base = data_start + int(hdr[sc_key]["data_offsets"][0])
 
     def __call__(self, indices: mx.array) -> mx.array:
         idx_np = np.asarray(indices, dtype=np.int64)
@@ -197,8 +212,253 @@ class BW16Pack6SparseMoeBlock(nn.Module):
         return (y + shared_y).reshape(*orig_shape)
 
 
+_GLC_UNI_MAGIC = b"GLC-UNI1"
+
+
+def _pack_bw16_pack6_numpy(z_2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack int8 z_codes [N, K] into 2-bit planar BW16-Pack6 uint32 words + CSR escapes (matches fn_moe.metal)."""
+    z = np.ascontiguousarray(z_2d, dtype=np.int8)
+    N, K = int(z.shape[0]), int(z.shape[1])
+    if K % 16 != 0:
+        raise ValueError(f"BW16-Pack6 requires K % 16 == 0, got shape ({N}, {K})")
+    esc_mask = (z < -31) | (z > 31)
+    q = np.where(esc_mask, 0, z.astype(np.int32) + 32).astype(np.uint32)
+    q_blk = q.reshape(N, K // 16, 16)
+    shifts = (np.arange(16, dtype=np.uint32) * 2).reshape(1, 1, 16)
+    p0 = np.bitwise_or.reduce((q_blk & 3) << shifts, axis=2).astype(np.uint32)
+    p1 = np.bitwise_or.reduce(((q_blk >> 2) & 3) << shifts, axis=2).astype(np.uint32)
+    p2 = np.bitwise_or.reduce(((q_blk >> 4) & 3) << shifts, axis=2).astype(np.uint32)
+
+    esc_rows, esc_cols = np.nonzero(esc_mask)
+    counts = np.bincount(esc_rows, minlength=N).astype(np.uint32)
+    esc_row_ptr = np.zeros(N + 1, dtype=np.uint32)
+    np.cumsum(counts, out=esc_row_ptr[1:])
+    esc_col = esc_cols.astype(np.uint16)
+    esc_z = z[esc_rows, esc_cols].astype(np.int8)
+    return p0, p1, p2, esc_row_ptr, esc_col, esc_z
+
+
+def _raw_bytes_to_mx(raw_bytes: bytes, dtype_name: str, shape: Tuple[int, ...]) -> mx.array:
+    """Convert raw little-endian tensor bytes directly to mx.array without requiring PyTorch."""
+    if dtype_name == "bfloat16":
+        u16 = np.frombuffer(raw_bytes, dtype=np.uint16).reshape(shape).copy()
+        return mx.array(u16).view(mx.bfloat16)
+    np_map = {
+        "float16": np.float16,
+        "float32": np.float32,
+        "float64": np.float64,
+        "int8": np.int8,
+        "uint8": np.uint8,
+        "int16": np.int16,
+        "uint16": np.uint16,
+        "int32": np.int32,
+        "uint32": np.uint32,
+        "int64": np.int64,
+        "uint64": np.uint64,
+        "bool": np.bool_,
+    }
+    if dtype_name not in np_map:
+        raise ValueError(f"Unsupported .glcu tensor dtype for MLX: {dtype_name!r}")
+    arr = np.frombuffer(raw_bytes, dtype=np_map[dtype_name]).reshape(shape).copy()
+    return mx.array(arr)
+
+
+def _read_glcu_frame(fh: Any, ent: Dict[str, Any]) -> Tuple[int, Dict[str, Any], bytes]:
+    fh.seek(int(ent["offset"]))
+    chunk = fh.read(int(ent["nbytes"]))
+    if len(chunk) < 14:
+        raise ValueError("Truncated GLC-UNI1 frame")
+    magic, ver, flags, hdr_len = struct.unpack("<8sBBI", chunk[:14])
+    if magic != _GLC_UNI_MAGIC or ver != 1:
+        raise ValueError(f"Invalid GLC-UNI1 header: magic={magic!r}, ver={ver}")
+    hdr_bytes = chunk[14 : 14 + hdr_len]
+    if flags & 2:
+        hdr_bytes = zlib.decompress(hdr_bytes)
+    meta = json.loads(hdr_bytes.decode("utf-8"))
+    return flags, meta, chunk[14 + hdr_len :]
+
+
+def _load_qwen4_facet_from_glcu(
+    mdir: Path,
+    lm: Any,
+    cfg: Any,
+    *,
+    verify_sha256: bool = True,
+) -> Tuple[int, int]:
+    """Load unified GLC-UNI1 (.glcu) Selenite-Qwen4-35B-A3B-Facet directly into mlx_vlm LanguageModel (zero PyTorch)."""
+    from georefine_runtime.pack_qwen4_facet_to_glcu import decode_bw16_huff_z_codes
+
+    manifest = json.loads((mdir / "glc_uni_manifest.json").read_text())
+    default_blob = mdir / str(manifest.get("blob_file", "model.glcu"))
+    tensors_map: Dict[str, Dict[str, Any]] = manifest["tensors"]
+
+    def _shard_path(ent: Dict[str, Any]) -> Path:
+        sf = ent.get("shard_file")
+        return mdir / str(sf) if sf else default_blob
+
+    dense_weights: Dict[str, mx.array] = {}
+    moe_gu: Dict[int, Tuple[Dict[str, mx.array], Tuple[int, int, int, bool, bool]]] = {}
+    moe_dn: Dict[int, Tuple[Dict[str, mx.array], Tuple[int, int, int, bool, bool]]] = {}
+
+    open_files: Dict[Path, Any] = {}
+    try:
+        for tname, ent in tensors_map.items():
+            if tname.startswith("model.visual.") or tname.startswith("mtp."):
+                continue
+            kind = str(ent.get("kind", "torch_tensor"))
+            sp = _shard_path(ent)
+
+            if kind == "mmap_q8_ple":
+                V, D = int(ent["shape"][0]), int(ent["shape"][1])
+                q8_off = int(ent["q8_file_offset"])
+                sc_off = int(ent["scale_file_offset"])
+                for layer_idx, layer in enumerate(lm.model.layers):
+                    if hasattr(layer, "ple"):
+                        layer.ple.ple_embedding.ngram_embedding = MmapQ8PLEEmbedding(
+                            sp, tname, V, D, q8_offset=q8_off, scale_offset=sc_off
+                        )
+                        print(
+                            f"  [mmap Q8 PLE .glcu] layer {layer_idx}: {V:,}x{D} mapped off-RAM from {sp.name} (0.0 GiB RAM)",
+                            flush=True,
+                        )
+                continue
+
+            fh = open_files.get(sp)
+            if fh is None:
+                fh = sp.open("rb")
+                open_files[sp] = fh
+            flags, meta, body = _read_glcu_frame(fh, ent)
+
+            if kind == "bw16_pack6_moe":
+                pos = 0
+                sec_map: Dict[str, Tuple[Dict[str, Any], bytes]] = {}
+                for sec in meta["sections"]:
+                    nb = int(sec["nbytes"])
+                    sec_map[sec["name"]] = (sec, body[pos : pos + nb])
+                    pos += nb
+                shape = [int(d) for d in meta["shape"]]
+                E, N, K = shape[0], shape[1], shape[2]
+                z_coder = str(meta.get("z_coder", "bw16_huff"))
+                if z_coder == "bw16_huff":
+                    hs = np.frombuffer(sec_map["huff_stream"][1], dtype=np.uint8)
+                    go_sec, go_b = sec_map["grp_bit_off_z"]
+                    go = np.frombuffer(zlib.decompress(go_b), dtype=np.uint32).reshape(go_sec["shape"])
+                    hl = np.frombuffer(sec_map["huff_lut"][1], dtype=np.uint16)
+                    z_all = decode_bw16_huff_z_codes(hs, go, hl, E * N, K).reshape(E, N, K)
+                elif z_coder == "zlib":
+                    z_all = np.frombuffer(zlib.decompress(sec_map["z_codes_z"][1]), dtype=np.int8).reshape(E, N, K)
+                else:
+                    raise ValueError(f"Unsupported bw16_pack6 z_coder={z_coder!r}")
+
+                gs_np: Optional[np.ndarray] = None
+                if "group_scale_z" in sec_map:
+                    gs_sec, gs_b = sec_map["group_scale_z"]
+                    gs_np = np.frombuffer(zlib.decompress(gs_b), dtype=np.float16).reshape(gs_sec["shape"]).copy()
+                rs_np: Optional[np.ndarray] = None
+                if "row_scale" in sec_map:
+                    rs_sec, rs_b = sec_map["row_scale"]
+                    rs_np = np.frombuffer(rs_b, dtype=np.float32).reshape(rs_sec["shape"]).copy()
+                cid_np: Optional[np.ndarray] = None
+                if "cid_z" in sec_map:
+                    cid_sec, cid_b = sec_map["cid_z"]
+                    cid_np = np.frombuffer(zlib.decompress(cid_b), dtype=np.uint8).reshape(cid_sec["shape"]).copy()
+                meta_arr = np.asarray(meta["meta"], dtype=np.int64)
+
+                if verify_sha256:
+                    expected_sha = meta.get("source_sha256") or ent.get("source_sha256")
+                    if expected_sha:
+                        h = hashlib.sha256()
+                        h.update(np.ascontiguousarray(z_all, dtype=np.int8).tobytes())
+                        if gs_np is not None:
+                            h.update(gs_np.tobytes())
+                        if rs_np is not None:
+                            h.update(rs_np.tobytes())
+                        if cid_np is not None:
+                            h.update(cid_np.tobytes())
+                        h.update(meta_arr.tobytes())
+                        if h.hexdigest() != expected_sha:
+                            raise ValueError(f"SHA-256 mismatch on {tname!r}")
+
+                p0s, p1s, p2s, rptrs, ecols, ezs = [], [], [], [], [], []
+                eoff = [0]
+                for e in range(E):
+                    p0_e, p1_e, p2_e, rptr_e, ecol_e, ez_e = _pack_bw16_pack6_numpy(z_all[e])
+                    p0s.append(p0_e)
+                    p1s.append(p1_e)
+                    p2s.append(p2_e)
+                    rptrs.append(rptr_e)
+                    n_esc = int(rptr_e[-1])
+                    if n_esc > 0:
+                        ecols.append(ecol_e)
+                        ezs.append(ez_e)
+                    eoff.append(eoff[-1] + n_esc)
+
+                packed = {
+                    "p0": mx.array(np.stack(p0s, axis=0)),
+                    "p1": mx.array(np.stack(p1s, axis=0)),
+                    "p2": mx.array(np.stack(p2s, axis=0)),
+                    "group_scale": mx.array(gs_np if gs_np is not None else np.ones((E, N, K // 64), dtype=np.float16)),
+                    "esc_row_ptr": mx.array(np.stack(rptrs, axis=0)),
+                    "esc_expert_offset": mx.array(np.asarray(eoff, dtype=np.int64)),
+                    "esc_col": mx.array(np.concatenate(ecols, axis=0) if ecols else np.zeros(1, dtype=np.uint16)),
+                    "esc_z": mx.array(np.concatenate(ezs, axis=0) if ezs else np.zeros(1, dtype=np.int8)),
+                }
+                for v in packed.values():
+                    mx.eval(v)
+                meta_tuple = (
+                    int(meta_arr[0]),
+                    int(meta_arr[1]),
+                    int(meta_arr[2]),
+                    bool(meta_arr[3]) if meta_arr.size > 3 else False,
+                    bool(meta_arr[4]) if meta_arr.size > 4 else True,
+                )
+                lidx = int(tname.split("layers.")[1].split(".")[0])
+                if ".mlp.experts.gate_up_proj" in tname:
+                    moe_gu[lidx] = (packed, meta_tuple)
+                elif ".mlp.experts.down_proj" in tname:
+                    moe_dn[lidx] = (packed, meta_tuple)
+            elif kind == "torch_tensor":
+                dtype_name = str(ent.get("dtype", "bfloat16"))
+                shape = tuple(int(d) for d in ent["shape"])
+                if not ((flags & 1) or "planes" not in meta):
+                    raise ValueError(f"Plane-split torch_tensor {tname!r} requires raw/zlib framing in MLX loader")
+                raw_bytes = zlib.decompress(body) if (flags & 4) else body
+                if verify_sha256:
+                    expected_sha = meta.get("source_sha256") or ent.get("source_sha256")
+                    if expected_sha and hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+                        raise ValueError(f"SHA-256 mismatch on {tname!r}")
+                w_mx = _raw_bytes_to_mx(raw_bytes, dtype_name, shape)
+                lm_key = tname[len("model.language_model.") :] if tname.startswith("model.language_model.") else tname
+                if not lm_key.startswith("lm_head."):
+                    lm_key = "model." + lm_key
+                if "conv1d.weight" in lm_key and w_mx.ndim == 3 and w_mx.shape[-1] != 1:
+                    w_mx = w_mx.moveaxis(2, 1)
+                mx.eval(w_mx)
+                dense_weights[lm_key] = w_mx
+    finally:
+        for fh in open_files.values():
+            fh.close()
+
+    lm.load_weights(list(dense_weights.items()), strict=False)
+    for lidx in sorted(moe_gu.keys()):
+        gu_d, gu_meta = moe_gu[lidx]
+        dn_d, dn_meta = moe_dn[lidx]
+        old_mlp = lm.model.layers[lidx].mlp
+        lm.model.layers[lidx].mlp = BW16Pack6SparseMoeBlock(
+            gate=old_mlp.gate,
+            shared_expert=old_mlp.shared_expert,
+            shared_expert_gate=old_mlp.shared_expert_gate,
+            gu_packed=gu_d,
+            gu_meta=gu_meta,
+            dn_packed=dn_d,
+            dn_meta=dn_meta,
+            top_k=cfg.text_config.num_experts_per_tok,
+        )
+    return len(dense_weights), len(moe_gu)
+
+
 def load_qwen4_facet_bw16_language_model(model_dir: str | Path):
-    """Load Selenite-Qwen4-35B-A3B-Facet (BW16-Pack6 + 8-bit mmap PLE) into mlx_vlm LanguageModel."""
+    """Load Selenite-Qwen4-35B-A3B-Facet (unified `.glcu` OR `safetensors + mmap PLE`) into mlx_vlm LanguageModel."""
     from mlx_vlm.models.qwen4_exp.config import ModelConfig
     from mlx_vlm.models.qwen4_exp.language import LanguageModel
 
@@ -206,11 +466,21 @@ def load_qwen4_facet_bw16_language_model(model_dir: str | Path):
     mdir = Path(model_dir)
     cfg_dict = json.loads((mdir / "config.json").read_text())
     cfg = ModelConfig.from_dict(cfg_dict)
+    lm = LanguageModel(cfg.text_config, cfg)
+
+    if (mdir / "glc_uni_manifest.json").exists():
+        n_dense, n_moe = _load_qwen4_facet_from_glcu(mdir, lm, cfg)
+        mx.eval(lm.parameters())
+        print(
+            f"  [READY .glcu] {n_dense} protected tensors + {n_moe} BW16-Pack6 MoE layers "
+            f"loaded in {time.perf_counter()-t0:.1f}s",
+            flush=True,
+        )
+        return lm, cfg
+
     index = json.loads((mdir / "model.safetensors.index.json").read_text())
     weight_map: Dict[str, str] = index["weight_map"]
     ple_manifest = json.loads((mdir / "fn_ple_store" / "ple_manifest.json").read_text())
-
-    lm = LanguageModel(cfg.text_config, cfg)
 
     # 1. Replace PLE N-gram embedding with zero-RAM MmapQ8PLEEmbedding
     for entry in ple_manifest:

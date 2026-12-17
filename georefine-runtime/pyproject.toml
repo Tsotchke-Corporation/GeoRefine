@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "georefine-runtime"
-version = "3.8.2"
+version = "3.8.3"
 description = "Unified native lossless codec runtime (E4M8 Clear + BW16-Pack6 Facet + 0-GiB mmap PLE) for stock vLLM, SGLang, mlx-lm, and transformers."
 readme = "README.md"
 requires-python = ">=3.10"

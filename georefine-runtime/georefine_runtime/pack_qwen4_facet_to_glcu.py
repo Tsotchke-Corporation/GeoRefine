@@ -285,20 +285,28 @@ def _encode_bw16_pack6_group_frame(
     body_parts: list[bytes] = []
     sections: list[dict[str, Any]] = []
 
-    if z_coder == "bw16_huff":
-        hs, go, hl = encode_bw16_huff_z_codes(z_2d)
-        hs_b = hs.tobytes()
-        go_b = zlib.compress(go.tobytes(), level=3)
-        hl_b = hl.tobytes()
-        body_parts.extend([hs_b, go_b, hl_b])
-        sections.append({"name": "huff_stream", "nbytes": len(hs_b), "dtype": "uint8", "shape": [int(hs.size)]})
-        sections.append({"name": "grp_bit_off_z", "nbytes": len(go_b), "dtype": "uint32", "shape": list(go.shape)})
-        sections.append({"name": "huff_lut", "nbytes": len(hl_b), "dtype": "uint16", "shape": [int(hl.size)]})
-    elif z_coder == "zlib":
+    eff_z_coder = z_coder
+    if eff_z_coder == "bw16_huff" and (int(z_2d.shape[1]) % 64) != 0:
+        eff_z_coder = "zlib"
+
+    if eff_z_coder == "bw16_huff":
+        try:
+            hs, go, hl = encode_bw16_huff_z_codes(z_2d)
+        except RuntimeError:
+            eff_z_coder = "zlib"
+        else:
+            hs_b = hs.tobytes()
+            go_b = zlib.compress(go.tobytes(), level=3)
+            hl_b = hl.tobytes()
+            body_parts.extend([hs_b, go_b, hl_b])
+            sections.append({"name": "huff_stream", "nbytes": len(hs_b), "dtype": "uint8", "shape": [int(hs.size)]})
+            sections.append({"name": "grp_bit_off_z", "nbytes": len(go_b), "dtype": "uint32", "shape": list(go.shape)})
+            sections.append({"name": "huff_lut", "nbytes": len(hl_b), "dtype": "uint16", "shape": [int(hl.size)]})
+    if eff_z_coder == "zlib":
         z_b = zlib.compress(z_all.tobytes(), level=6)
         body_parts.append(z_b)
         sections.append({"name": "z_codes_z", "nbytes": len(z_b), "dtype": "int8", "shape": shape_list})
-    else:
+    elif eff_z_coder != "bw16_huff":
         raise ValueError(f"Unsupported z_coder={z_coder!r}; expected 'bw16_huff' or 'zlib'")
 
     if gs_np is not None:
@@ -318,7 +326,7 @@ def _encode_bw16_pack6_group_frame(
     src_bytes = z_all.nbytes + (gs_np.nbytes if gs_np is not None else 0)
     frame_meta = {
         "v": 1,
-        "z_coder": z_coder,
+        "z_coder": eff_z_coder,
         "is_moe": bool(is_moe),
         "shape": shape_list,
         "meta": [int(v) for v in meta_arr.tolist()],
@@ -330,7 +338,7 @@ def _encode_bw16_pack6_group_frame(
     idx_entry = {
         "kind": "bw16_pack6_moe" if is_moe else "bw16_pack6_linear",
         "shape": shape_list,
-        "z_coder": z_coder,
+        "z_coder": eff_z_coder,
         "meta": [int(v) for v in meta_arr.tolist()],
         "source_bytes": src_bytes,
         "source_sha256": src_sha,

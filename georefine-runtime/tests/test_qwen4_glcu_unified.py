@@ -372,3 +372,67 @@ def test_shard_tamper_fails_closed_and_c17_huff_decode_parity(tmp_path: Path) ->
         z_k = decode_bw16_huff_z_codes(hs_k, go_k, hl_k, 16, 64, core_lib=lib)
         np.testing.assert_array_equal(z_k, z_const)
 
+
+def test_mlx_35b_glcu_direct_reader_bit_exact(tmp_path: Path) -> None:
+    mlx_mod = pytest.importorskip("mlx.core")
+    from georefine_runtime.qwen4_facet_bw16_mlx_loader import (
+        MmapQ8PLEEmbedding,
+        _pack_bw16_pack6_numpy,
+        _raw_bytes_to_mx,
+    )
+
+    src_dir = tmp_path / "src_mlx"
+    dst_dir = tmp_path / "dst_mlx"
+    ref = _build_full_synthetic_qwen4_src(src_dir, vocab_size=128, hidden_size=128, inter_size=64, num_experts=2)
+    pack_qwen4_facet_to_glcu(src_dir, dst_dir, z_coder="bw16_huff", separate_ple_shard=True)
+
+    # 1. Verify _pack_bw16_pack6_numpy matches pack_bw16_pack6_torch bit-exact on realistic z_codes with escapes
+    rng = np.random.default_rng(123)
+    z = np.clip(np.round(rng.normal(0.0, 12.0, size=(16, 128))), -100, 100).astype(np.int8)
+    z[0, 3] = 64
+    z[5, 19] = -77
+    p0_np, p1_np, p2_np, rptr_np, ecol_np, ez_np = _pack_bw16_pack6_numpy(z)
+    from georefine_runtime.qwen4_facet_torch import pack_bw16_pack6_torch
+    d_pt = pack_bw16_pack6_torch(z, np.ones((16, 2), dtype=np.float16), fwht64=True)
+    np.testing.assert_array_equal(p0_np, d_pt["p0"].numpy().view(np.uint32))
+    np.testing.assert_array_equal(p1_np, d_pt["p1"].numpy().view(np.uint32))
+    np.testing.assert_array_equal(p2_np, d_pt["p2"].numpy().view(np.uint32))
+    np.testing.assert_array_equal(rptr_np, d_pt["esc_row_ptr"].numpy().view(np.uint32))
+    np.testing.assert_array_equal(ecol_np, d_pt["esc_col"].numpy().view(np.uint16))
+    np.testing.assert_array_equal(ez_np, d_pt["esc_z"].numpy())
+
+    # 2. Verify MmapQ8PLEEmbedding directly on unified .glcu page-aligned offsets
+    reader = GLCUniArchiveReader(dst_dir, verify_tensor_sha256=True)
+    ple_name = next(k for k, v in reader.tensors.items() if v.get("kind") == "mmap_q8_ple")
+    pinfo = reader.get_mmap_ple_info(ple_name)
+    V, D = int(pinfo["shape"][0]), int(pinfo["shape"][1])
+    emb = MmapQ8PLEEmbedding(
+        pinfo["shard_path"],
+        ple_name,
+        V,
+        D,
+        q8_offset=pinfo["q8_file_offset"],
+        scale_offset=pinfo["scale_file_offset"],
+    )
+    try:
+        idx = mlx_mod.array([[0, 2, 3]], dtype=mlx_mod.int64)
+        out = emb(idx)
+        mlx_mod.eval(out)
+        assert tuple(out.shape) == (1, 3, D)
+        assert out.dtype == mlx_mod.bfloat16
+    finally:
+        emb.close()
+
+    # 3. Verify _raw_bytes_to_mx BF16 round-trip bit-exact without PyTorch
+    orig_bf16 = ref["tensors"]["lm_head.weight"]
+    raw_b = orig_bf16.view(torch.uint8).numpy().tobytes()
+    mx_arr = _raw_bytes_to_mx(raw_b, "bfloat16", tuple(orig_bf16.shape))
+    mlx_mod.eval(mx_arr)
+    assert mx_arr.dtype == mlx_mod.bfloat16
+    assert tuple(mx_arr.shape) == tuple(orig_bf16.shape)
+    np.testing.assert_array_equal(
+        np.asarray(mx_arr.view(mlx_mod.uint16)),
+        orig_bf16.view(torch.uint16).numpy(),
+    )
+
+
