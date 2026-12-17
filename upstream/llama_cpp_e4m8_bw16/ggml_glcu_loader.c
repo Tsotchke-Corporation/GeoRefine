@@ -109,9 +109,9 @@ int ggml_glcu_build_bw16_pack6_matrix(
     const size_t n_subblocks = (size_t)n_rows * (size_t)(n_cols / QK_BW16_SUBBLOCK);
     const size_t n_groups    = (size_t)n_rows * (size_t)(n_cols / QK_BW16_PACK6);
 
-    uint32_t n_esc = 0u;
-    for (size_t i = 0; i < (size_t)n_rows * (size_t)n_cols; ++i) {
-        if (z_codes[i] < -31 || z_codes[i] > 31) n_esc++;
+    const uint32_t n_esc = ggml_bw16_pack6_count_escapes(z_codes, n_rows, n_cols);
+    if (n_esc == UINT32_MAX) {
+        return -1;
     }
 
     uint32_t *p0      = (uint32_t *)calloc(n_subblocks, sizeof(uint32_t));
@@ -137,37 +137,16 @@ int ggml_glcu_build_bw16_pack6_matrix(
         memcpy(sc_buf, scales, n_groups * sizeof(float));
     }
 
-    const uint32_t sb_per_row = n_cols / QK_BW16_SUBBLOCK;
-    uint32_t esc_pos = 0u;
-    for (uint32_t r = 0; r < n_rows; ++r) {
-        rptr[r] = esc_pos;
-        const int8_t *z_row = z_codes + (size_t)r * (size_t)n_cols;
-        for (uint32_t sb = 0; sb < sb_per_row; ++sb) {
-            uint32_t w0 = 0u, w1 = 0u, w2 = 0u;
-            const uint32_t col_base = sb * QK_BW16_SUBBLOCK;
-            for (uint32_t lane = 0; lane < QK_BW16_SUBBLOCK; ++lane) {
-                int8_t zv = z_row[col_base + lane];
-                uint32_t q;
-                if (zv < -31 || zv > 31) {
-                    q = 0u;
-                    ecol[esc_pos] = (uint16_t)(col_base + lane);
-                    ez[esc_pos]   = zv;
-                    esc_pos++;
-                } else {
-                    q = (uint32_t)((int32_t)zv + 32);
-                }
-                uint32_t sh = lane * 2u;
-                w0 |= (q & 3u) << sh;
-                w1 |= ((q >> 2) & 3u) << sh;
-                w2 |= ((q >> 4) & 3u) << sh;
-            }
-            size_t idx = (size_t)r * (size_t)sb_per_row + (size_t)sb;
-            p0[idx] = w0;
-            p1[idx] = w1;
-            p2[idx] = w2;
-        }
+    uint32_t packed_esc = 0u;
+    int rc = ggml_bw16_pack6_pack(
+        z_codes, n_rows, n_cols,
+        p0, p1, p2,
+        rptr, ecol, ez, n_esc, &packed_esc);
+    if (rc != 0) {
+        free(p0); free(p1); free(p2); free(cid_buf);
+        free(sc_buf); free(rptr); free(ecol); free(ez);
+        return rc;
     }
-    rptr[n_rows] = esc_pos;
 
     out_mat->n_rows        = n_rows;
     out_mat->n_cols        = n_cols;
@@ -180,7 +159,7 @@ int ggml_glcu_build_bw16_pack6_matrix(
     out_mat->esc_row_ptr   = rptr;
     out_mat->esc_col       = ecol;
     out_mat->esc_z         = ez;
-    out_mat->n_escapes     = n_esc;
+    out_mat->n_escapes     = packed_esc;
     out_mat->apply_fwht64  = apply_fwht64;
     out_mat->is_sequency_t = is_sequency_t;
     return 0;
@@ -190,39 +169,16 @@ int ggml_glcu_unpack_bw16_pack6_z_i8(
     const ggml_bw16_pack6_matrix *mat,
     int8_t                       *out_z)
 {
-    if (!mat || !out_z || !mat->p0 || !mat->p1 || !mat->p2 ||
-        mat->n_rows == 0u || mat->n_cols == 0u || (mat->n_cols % QK_BW16_SUBBLOCK) != 0u) {
+    if (!mat || !out_z) {
         return -1;
     }
-    const uint32_t sb_per_row = mat->n_cols / QK_BW16_SUBBLOCK;
-    for (uint32_t r = 0; r < mat->n_rows; ++r) {
-        int8_t *z_row = out_z + (size_t)r * (size_t)mat->n_cols;
-        for (uint32_t sb = 0; sb < sb_per_row; ++sb) {
-            size_t idx = (size_t)r * (size_t)sb_per_row + (size_t)sb;
-            uint32_t w0 = mat->p0[idx];
-            uint32_t w1 = mat->p1[idx];
-            uint32_t w2 = mat->p2[idx];
-            uint32_t col_base = sb * QK_BW16_SUBBLOCK;
-            for (uint32_t lane = 0; lane < QK_BW16_SUBBLOCK; ++lane) {
-                uint32_t sh = lane * 2u;
-                uint32_t q = ((w0 >> sh) & 3u)
-                           | (((w1 >> sh) & 3u) << 2)
-                           | (((w2 >> sh) & 3u) << 4);
-                z_row[col_base + lane] = (q == 0u) ? (int8_t)0 : (int8_t)((int32_t)q - 32);
-            }
-        }
-        if (mat->n_escapes > 0u && mat->esc_row_ptr && mat->esc_col && mat->esc_z) {
-            uint32_t s = mat->esc_row_ptr[r];
-            uint32_t e = mat->esc_row_ptr[r + 1u];
-            for (uint32_t k = s; k < e; ++k) {
-                uint16_t c = mat->esc_col[k];
-                if (c < mat->n_cols) {
-                    z_row[c] = mat->esc_z[k];
-                }
-            }
-        }
-    }
-    return 0;
+    return ggml_bw16_pack6_unpack_z(
+        mat->p0, mat->p1, mat->p2,
+        mat->n_escapes > 0u ? mat->esc_row_ptr : NULL,
+        mat->n_escapes > 0u ? mat->esc_col     : NULL,
+        mat->n_escapes > 0u ? mat->esc_z       : NULL,
+        mat->n_rows, mat->n_cols,
+        out_z);
 }
 
 void ggml_glcu_free_bw16_pack6_matrix(ggml_bw16_pack6_matrix *mat)
