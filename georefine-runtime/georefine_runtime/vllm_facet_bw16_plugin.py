@@ -3147,6 +3147,9 @@ def load_facet_glcu_weights_into_vllm_model(
                 if (tn.startswith("mtp.") or tn.startswith("model.mtp.")) and not has_mtp:
                     skipped_uninstantiated += 1
                     continue
+                if callable(load_weights_fn) and (".rotary_emb." in tn or tn.startswith("rotary_emb.")):
+                    skipped_uninstantiated += 1
+                    continue
                 ent = reader.tensors[tn]
                 sfh = _get_shard_fh(reader.shard_path_for(ent))
                 t = reader.decode_torch_tensor(tn, fh=sfh)
@@ -3328,11 +3331,21 @@ def load_facet_glcu_weights_into_vllm_model(
                 dn_meta_t = (dn_m[0], dn_m[1], dn_m[2], bool(dn_m[3]), bool(dn_m[4]))
                 old_mlp = layers_list[lidx_i].mlp
                 experts_mod = getattr(old_mlp, "experts", None)
-                experts_qm = getattr(experts_mod, "quant_method", None) if experts_mod is not None else None
-                if experts_qm is not None and hasattr(experts_qm, "bind_packed_experts"):
+                routed_mod = getattr(experts_mod, "routed_experts", None) if experts_mod is not None else None
+                target_experts_mod = None
+                experts_qm = None
+                for _cand_em in (routed_mod, experts_mod):
+                    if _cand_em is None:
+                        continue
+                    _cand_qm = getattr(_cand_em, "quant_method", None)
+                    if _cand_qm is not None and hasattr(_cand_qm, "bind_packed_experts"):
+                        target_experts_mod = _cand_em
+                        experts_qm = _cand_qm
+                        break
+                if target_experts_mod is not None and experts_qm is not None:
                     bw16_resident_bytes += int(
                         experts_qm.bind_packed_experts(
-                            experts_mod,
+                            target_experts_mod,
                             gu_d,
                             gu_meta_t,
                             dn_d,
