@@ -27,7 +27,9 @@ from georefine_runtime.qwen4_facet_torch import (
     detect_facet_repo_format,
     load_facet_model,
     load_facet_safetensors_weights_into_model,
+    pack_bw16_pack6_moe_torch,
     pack_bw16_pack6_torch,
+    unpack_bw16_pack6_batched,
     unpack_bw16_pack6_to_tensor,
 )
 from georefine_runtime.sglang_adapter import (
@@ -37,6 +39,7 @@ from georefine_runtime.sglang_adapter import (
     register_sglang_quantization,
 )
 from georefine_runtime.vllm_facet_bw16_plugin import (
+    FacetBW16FusedMoEMethod,
     FacetQuantizedLMHeadMethod,
     FacetQuantizedLMHeadSlot,
     GeoRefineFacetBW16VLLMConfig,
@@ -65,6 +68,7 @@ __all__ = [
     "CLEAR_E4M8_QUANT_NAME",
     "E4M8Linear",
     "FACET_BW16_QUANT_NAME",
+    "FacetBW16FusedMoEMethod",
     "FacetBW16Linear",
     "FacetBW16MoE",
     "FacetQuantizedLMHeadMethod",
@@ -86,11 +90,13 @@ __all__ = [
     "estimate_qwen4_35b_glcu_disk_bytes",
     "load_facet_model",
     "load_facet_safetensors_weights_into_model",
+    "pack_bw16_pack6_moe_torch",
     "pack_bw16_pack6_torch",
     "pack_qwen4_facet_to_glcu",
     "register_all",
     "register_hf_quantizer",
     "register_sglang_quantization",
     "register_vllm_plugins",
+    "unpack_bw16_pack6_batched",
     "unpack_bw16_pack6_to_tensor",
 ]

@@ -86,7 +86,7 @@ class FacetGenerationEngine:
         else:
             gen_kwargs["do_sample"] = False
 
-        with torch.no_grad():
+        with torch.inference_mode():
             out_ids = self.model.generate(input_ids, **gen_kwargs)
 
         new_ids = out_ids[0, prompt_tokens:]

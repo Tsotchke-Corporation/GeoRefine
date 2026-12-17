@@ -30,3 +30,16 @@ georefine_clear_e4m8 = "georefine_runtime.vllm_plugin:register"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["georefine_runtime*"]
+
+[tool.setuptools.package-data]
+georefine_runtime = [
+    "*.so",
+    "*.dylib",
+    "*.dll",
+    "lib/*.so",
+    "lib/*.dylib",
+    "lib/*.dll",
+    "libs/*.so",
+    "libs/*.dylib",
+    "libs/*.dll",
+]
