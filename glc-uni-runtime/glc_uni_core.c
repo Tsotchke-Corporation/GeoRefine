@@ -33,7 +33,7 @@ static inline void write_u32_le(uint8_t *p, uint32_t v) {
 }
 
 static inline uint16_t read_u16_le(const uint8_t *p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
 }
 
 static inline uint32_t read_u32_le(const uint8_t *p) {
@@ -1146,6 +1146,7 @@ int glc_uni_bw16_huff_encode_z_i8(
     }
 
     int present[256];
+    memset(present, 0, sizeof(present));
     int n_present = 0;
     for (int s = 0; s < 256; ++s) {
         if (counts[s] > 0u) {
@@ -1165,6 +1166,8 @@ int glc_uni_bw16_huff_encode_z_i8(
         /* Build standard Huffman tree (at most 511 nodes for 256 symbols) */
         bw16_huff_node_t nodes[512];
         int active[256];
+        memset(nodes, 0, sizeof(nodes));
+        memset(active, 0, sizeof(active));
         int n_nodes = 0;
         int n_active = 0;
         for (int i = 0; i < n_present; ++i) {
@@ -1175,7 +1178,7 @@ int glc_uni_bw16_huff_encode_z_i8(
             nodes[n_nodes].sym = s;
             active[n_active++] = n_nodes++;
         }
-        while (n_active > 1) {
+        while (n_active > 1 && n_nodes < 512) {
             int m1 = 0;
             for (int i = 1; i < n_active; ++i) {
                 if (nodes[active[i]].freq < nodes[active[m1]].freq) {
@@ -1200,7 +1203,9 @@ int glc_uni_bw16_huff_encode_z_i8(
             nodes[n_nodes].sym = -1;
             active[n_active++] = n_nodes++;
         }
-        bw16_huff_walk_depths(nodes, active[0], 0, lens);
+        if (n_active > 0) {
+            bw16_huff_walk_depths(nodes, active[0], 0, lens);
+        }
 
         /* Enforce LMAX = 12 via Kraft budget repair */
         const uint32_t LMAX = 12u;
@@ -1455,7 +1460,7 @@ GLC_UNI_API int glc_uni_bf16_encode(
     }
 
     for (size_t i = 0u; i < n_elems; ++i) {
-        uint16_t u = (uint16_t)src_bf16[2u * i] | ((uint16_t)src_bf16[2u * i + 1u] << 8);
+        uint16_t u = (uint16_t)((uint16_t)src_bf16[2u * i] | (uint16_t)((uint16_t)src_bf16[2u * i + 1u] << 8));
         exp_plane[i] = (uint8_t)((u >> 7) & 0xFFu);
         sm_plane[i] = (uint8_t)(((u >> 8) & 0x80u) | (u & 0x7Fu));
     }

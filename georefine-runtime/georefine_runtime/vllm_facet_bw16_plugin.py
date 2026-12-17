@@ -257,6 +257,86 @@ except ImportError:
                 raise NotImplementedError
 
 
+try:  # pragma: no cover - optional vLLM FusedMoE imports (vLLM 0.8–0.36+)
+    from vllm.model_executor.layers.fused_moe.layer import (
+        FusedMoE as _VLLMFusedMoE,
+        FusedMoEMethodBase,
+    )
+
+    VLLM_FUSED_MOE_AVAILABLE = True
+except ImportError:
+    try:  # pragma: no cover - alternate vLLM FusedMoE path
+        from vllm.model_executor.layers.fused_moe import (  # type: ignore[no-redef]
+            FusedMoE as _VLLMFusedMoE,
+            FusedMoEMethodBase,
+        )
+
+        VLLM_FUSED_MOE_AVAILABLE = True
+    except ImportError:
+        VLLM_FUSED_MOE_AVAILABLE = False
+        _VLLMFusedMoE = None  # type: ignore[assignment]
+
+        class FusedMoEMethodBase(QuantizeMethodBase):  # type: ignore[no-redef]
+            def __init__(self, moe: Any = None) -> None:
+                self.moe = moe
+
+            def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
+                return None
+
+            @abstractmethod
+            def create_weights(
+                self,
+                layer: nn.Module,
+                num_experts: int,
+                hidden_size: int,
+                intermediate_size_per_partition: int,
+                params_dtype: torch.dtype,
+                **extra_weight_attrs: Any,
+            ) -> None:
+                raise NotImplementedError
+
+            @abstractmethod
+            def apply(self, layer: nn.Module, x: torch.Tensor, router_logits: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+                raise NotImplementedError
+
+
+try:  # pragma: no cover - optional vLLM SharedFusedMoE (vLLM 0.11+ / 0.36 nightly)
+    from vllm.model_executor.layers.fused_moe.shared_fused_moe import (
+        SharedFusedMoE as _VLLMSharedFusedMoE,
+    )
+except ImportError:
+    try:  # pragma: no cover
+        from vllm.model_executor.layers.fused_moe.layer import (  # type: ignore[no-redef]
+            SharedFusedMoE as _VLLMSharedFusedMoE,
+        )
+    except ImportError:
+        _VLLMSharedFusedMoE = None  # type: ignore[assignment]
+
+
+_FUSED_MOE_CLASS_NAMES: frozenset[str] = frozenset(
+    {
+        "FusedMoE",
+        "SharedFusedMoE",
+        "Qwen4MoeExperts",
+        "Qwen3MoeExperts",
+        "Qwen3_5MoeExperts",
+    }
+)
+
+
+def _is_fused_moe_layer(layer: nn.Module) -> bool:
+    """Return True if `layer` is a vLLM `FusedMoE` / `SharedFusedMoE` or Qwen MoE experts container."""
+    if _VLLMFusedMoE is not None and isinstance(layer, _VLLMFusedMoE):
+        return True
+    if _VLLMSharedFusedMoE is not None and isinstance(layer, _VLLMSharedFusedMoE):
+        return True
+    for cls in type(layer).__mro__:
+        cname = cls.__name__
+        if cname in _FUSED_MOE_CLASS_NAMES or cname.endswith("FusedMoE"):
+            return True
+    return hasattr(layer, "moe_config")
+
+
 # ---------------------------------------------------------------------------
 # Native C17 & CUDA/HIP library discovery (all platforms)
 # ---------------------------------------------------------------------------
@@ -1505,41 +1585,17 @@ class GLCUniArchiveReader:
                     raise ValueError(f"SHA-256 mismatch on {name!r}: {actual_sha} != {expected_sha}")
 
         if is_moe:
-            E = shape[0]
+            from georefine_runtime.qwen4_facet_torch import pack_bw16_pack6_moe_torch
+
             fwht64 = bool(meta_arr[3]) if meta_arr.size > 3 else False
-            p0s, p1s, p2s, rptrs = [], [], [], []
-            ecols, ezs = [], []
-            eoff = [0]
-            for e in range(E):
-                sc_e = gs_np[e] if gs_np is not None else (rs_np[e] if rs_np is not None else 1.0)
-                cid_e = cid_np[e] if cid_np is not None else None
-                d = pack_bw16_pack6_torch(z_all[e], sc_e, cid=cid_e, fwht64=fwht64)
-                p0s.append(d["p0"])
-                p1s.append(d["p1"])
-                p2s.append(d["p2"])
-                rptrs.append(d["esc_row_ptr"])
-                n_esc = int(d["esc_row_ptr"][-1].item())
-                if n_esc > 0:
-                    ecols.append(d["esc_col"][:n_esc])
-                    ezs.append(d["esc_z"][:n_esc])
-                eoff.append(eoff[-1] + n_esc)
-            out_dict: dict[str, torch.Tensor] = {
-                "p0": torch.stack(p0s, dim=0),
-                "p1": torch.stack(p1s, dim=0),
-                "p2": torch.stack(p2s, dim=0),
-                "esc_row_ptr": torch.stack(rptrs, dim=0),
-                "esc_expert_offset": torch.tensor(eoff, dtype=torch.int64),
-                "esc_col": torch.cat(ecols, dim=0) if ecols else torch.zeros(1, dtype=torch.int16),
-                "esc_z": torch.cat(ezs, dim=0) if ezs else torch.zeros(1, dtype=torch.int8),
-                "meta": torch.from_numpy(meta_arr.copy()),
-            }
-            if gs_np is not None:
-                out_dict["group_scale"] = torch.from_numpy(gs_np.copy())
-            if rs_np is not None:
-                out_dict["row_scale"] = torch.from_numpy(rs_np.copy())
-            if cid_np is not None:
-                out_dict["cid"] = torch.from_numpy(cid_np.copy())
-            return out_dict
+            return pack_bw16_pack6_moe_torch(
+                z_all,
+                gs_np,
+                row_scale=rs_np,
+                cid=cid_np,
+                fwht64=fwht64,
+                meta=meta_arr,
+            )
 
         fwht64 = bool(meta_arr[2]) if meta_arr.size > 2 else False
         sc_2d = gs_np if gs_np is not None else (rs_np if rs_np is not None else 1.0)
@@ -2157,6 +2213,175 @@ class FacetBW16HuffLinearMethod(LinearMethodBase):
 
 
 # ---------------------------------------------------------------------------
+# vLLM FusedMoE Quantized Method (`FacetBW16FusedMoEMethod` — Zero Dense BF16)
+# ---------------------------------------------------------------------------
+class FacetBW16FusedMoEMethod(FusedMoEMethodBase):
+    """vLLM `FusedMoEMethodBase` keeping routed MoE experts packed in BW16-Pack6 (0 dense BF16 allocation).
+
+    Prevents vLLM 0.36+ from falling back to `UnquantizedFusedMoEMethod` on Qwen3/3.5/4 MoE layers
+    (which would allocate ~64+ GiB of unquantized BF16 experts and OOM on 48 GB GPUs).
+    """
+
+    def __init__(
+        self,
+        quant_config: "GeoRefineFacetBW16VLLMConfig",
+        prefix: str = "",
+        moe: Any = None,
+    ) -> None:
+        if moe is not None:
+            try:
+                super().__init__(moe)  # type: ignore[call-arg]
+            except TypeError:
+                super().__init__()
+        else:
+            try:
+                super().__init__()
+            except TypeError:
+                super().__init__(None)  # type: ignore[call-arg]
+        self.quant_config = quant_config
+        self.prefix = str(prefix)
+        self.moe = moe
+
+    @property
+    def is_monolithic(self) -> bool:
+        return True
+
+    def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
+        return None
+
+    def maybe_make_prepare_finalize(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return None
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        """Zero-dense BF16 parameter creation: registers 0-byte placeholders and metadata only."""
+        del extra_weight_attrs
+        layer.facet_bw16_num_experts = int(num_experts)
+        layer.facet_bw16_hidden_size = int(hidden_size)
+        layer.facet_bw16_intermediate_size = int(intermediate_size_per_partition)
+        layer.facet_bw16_params_dtype = params_dtype
+        layer.facet_bw16_prefix = self.prefix
+        layer.facet_bw16_moe_bound = False
+        # Register 0-element placeholders so attribute/dtype checks succeed with 0 bytes VRAM
+        layer.register_parameter(
+            "w13_weight",
+            nn.Parameter(torch.empty(0, dtype=params_dtype), requires_grad=False),
+        )
+        layer.register_parameter(
+            "w2_weight",
+            nn.Parameter(torch.empty(0, dtype=params_dtype), requires_grad=False),
+        )
+
+    def bind_packed_experts(
+        self,
+        layer: nn.Module,
+        gu_packed: Mapping[str, torch.Tensor],
+        gu_meta: tuple[int, int, int, bool, bool],
+        dn_packed: Mapping[str, torch.Tensor],
+        dn_meta: tuple[int, int, int, bool, bool],
+        *,
+        top_k: int = 8,
+        device: torch.device | str | None = None,
+        scales_f16: bool | None = None,
+    ) -> int:
+        """Bind compressed BW16-Pack6 expert weights onto `layer` and return resident bytes."""
+        from georefine_runtime.qwen4_facet_torch import FacetBW16MoE
+
+        experts_mod = FacetBW16MoE(
+            gate=None,
+            shared_expert=None,
+            shared_expert_gate=None,
+            gu_packed=gu_packed,
+            gu_meta=gu_meta,
+            dn_packed=dn_packed,
+            dn_meta=dn_meta,
+            top_k=int(top_k),
+            device=device,
+            scales_f16=scales_f16,
+        )
+        layer._facet_bw16_experts = experts_mod  # type: ignore[attr-defined]
+        layer.facet_bw16_moe_bound = True
+        return int(experts_mod.resident_bytes())
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        return None
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        top_k: int,
+        renormalize: bool = True,
+        use_grouped_topk: bool = False,
+        topk_group: int | None = None,
+        num_expert_group: int | None = None,
+        global_num_experts: int = -1,
+        expert_map: torch.Tensor | None = None,
+        custom_routing_function: Any = None,
+        scoring_func: str = "softmax",
+        e_score_correction_bias: torch.Tensor | None = None,
+        apply_router_weight_on_input: bool = False,
+        activation: str = "silu",
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        del use_grouped_topk, topk_group, num_expert_group, global_num_experts, apply_router_weight_on_input, activation, kwargs
+        experts_mod = getattr(layer, "_facet_bw16_experts", None)
+        if experts_mod is None:
+            raise RuntimeError(
+                f"FacetBW16FusedMoEMethod layer {self.prefix!r} has no bound BW16-Pack6 experts"
+            )
+
+        if callable(custom_routing_function):
+            topk_weights, topk_ids = custom_routing_function(
+                hidden_states=x,
+                gating_output=router_logits,
+                topk=top_k,
+                renormalize=renormalize,
+            )
+        else:
+            logits_f32 = router_logits.float()
+            if scoring_func == "sigmoid":
+                scores = torch.sigmoid(logits_f32)
+            else:
+                scores = F.softmax(logits_f32, dim=-1)
+            if e_score_correction_bias is not None:
+                sel_scores = scores + e_score_correction_bias.to(device=scores.device, dtype=torch.float32)
+                _, topk_ids = torch.topk(sel_scores, k=int(top_k), dim=-1)
+                topk_weights = scores.gather(dim=-1, index=topk_ids)
+            else:
+                topk_weights, topk_ids = torch.topk(scores, k=int(top_k), dim=-1)
+            if renormalize:
+                topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+        if expert_map is not None:
+            mapped = expert_map[topk_ids]
+            valid = mapped >= 0
+            topk_weights = torch.where(valid, topk_weights, torch.zeros_like(topk_weights))
+            topk_ids = torch.where(valid, mapped, torch.zeros_like(mapped))
+
+        return experts_mod.forward_with_routing(x, topk_weights, topk_ids)
+
+    def apply_monolithic(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        top_k = int(kwargs.pop("top_k", getattr(getattr(layer, "_facet_bw16_experts", None), "top_k", 8)))
+        return self.apply(layer, x, router_logits, top_k=top_k, **kwargs)
+
+
+# ---------------------------------------------------------------------------
 # Low-VRAM Quantized lm_head (`GEOREFINE_FACET_LM_HEAD_QUANT=q8|q4`)
 # ---------------------------------------------------------------------------
 class FacetQuantizedLMHeadSlot(nn.Module):
@@ -2340,17 +2565,19 @@ class FacetQuantizedLMHeadMethod:
 # vLLM QuantizationConfig (`georefine_facet_bw16`)
 # ---------------------------------------------------------------------------
 class GeoRefineFacetBW16VLLMConfig(QuantizationConfig):
-    """vLLM `QuantizationConfig` for Selenite-Facet `.glcu` (`bw16_gsr64` -> `bw16_huff`)."""
+    """vLLM `QuantizationConfig` for Selenite-Facet `.glcu` (`bw16_gsr64` -> `bw16_huff`) and BW16-Pack6 MoE."""
 
     def __init__(
         self,
         *,
         bw16_prefixes: Sequence[str] | None = None,
+        bw16_moe_prefixes: Sequence[str] | None = None,
         excluded_substrings: Sequence[str] = DEFAULT_EXCLUDED_BW16_SUBSTRINGS,
         verify_tensor_sha256: bool = False,
     ) -> None:
         super().__init__()
         self.bw16_prefixes: set[str] | None = set(bw16_prefixes) if bw16_prefixes is not None else None
+        self.bw16_moe_prefixes: set[str] | None = set(bw16_moe_prefixes) if bw16_moe_prefixes is not None else None
         self.excluded_substrings: tuple[str, ...] = tuple(excluded_substrings)
         self.verify_tensor_sha256: bool = bool(verify_tensor_sha256)
 
@@ -2370,24 +2597,53 @@ class GeoRefineFacetBW16VLLMConfig(QuantizationConfig):
     def get_config_filenames(cls) -> list[str]:
         return [GLC_UNI_INDEX_FILENAME]
 
+    @staticmethod
+    def _expand_prefix_aliases(prefix: str) -> tuple[str, ...]:
+        out = [prefix, _normalize_vllm_prefix(prefix)]
+        if prefix.startswith("model.language_model."):
+            out.append("model." + prefix[len("model.language_model.") :])
+        elif prefix.startswith("language_model.model."):
+            out.append("model." + prefix[len("language_model.model.") :])
+        elif prefix.startswith("model.layers."):
+            rest = prefix[len("model.") :]
+            out.append("model.language_model." + rest)
+            out.append("language_model.model." + rest)
+        return tuple(dict.fromkeys(out))
+
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "GeoRefineFacetBW16VLLMConfig":
         bw16_prefixes: set[str] | None = None
+        bw16_moe_prefixes: set[str] | None = None
         tensors = config.get("tensors")
         if isinstance(tensors, Mapping):
             bw16_prefixes = set()
+            bw16_moe_prefixes = set()
             for tname, meta in tensors.items():
-                if isinstance(meta, Mapping) and meta.get("kind") == "bw16_gsr64":
+                if not isinstance(meta, Mapping):
+                    continue
+                kind = meta.get("kind")
+                if kind in ("bw16_gsr64", "bw16_pack6_linear"):
                     p = _strip_weight_suffix(str(tname))
-                    bw16_prefixes.add(p)
-                    bw16_prefixes.add(_normalize_vllm_prefix(p))
+                    for alias in cls._expand_prefix_aliases(p):
+                        bw16_prefixes.add(alias)
                     # Also register parent fused module prefixes (qkv_proj, gate_up_proj, in_proj_qkvz)
                     fused = _constituent_to_fused_prefix(p)
                     if fused is not None:
-                        bw16_prefixes.add(fused)
-                        bw16_prefixes.add(_normalize_vllm_prefix(fused))
+                        for alias in cls._expand_prefix_aliases(fused):
+                            bw16_prefixes.add(alias)
+                elif kind == "bw16_pack6_moe":
+                    p = _strip_weight_suffix(str(tname))
+                    for alias in cls._expand_prefix_aliases(p):
+                        bw16_moe_prefixes.add(alias)
+                    for leaf_suf in (".gate_up_proj", ".down_proj", ".w13_weight", ".w2_weight"):
+                        if p.endswith(leaf_suf):
+                            parent = p[: -len(leaf_suf)]
+                            for alias in cls._expand_prefix_aliases(parent):
+                                bw16_moe_prefixes.add(alias)
+                            break
         return cls(
             bw16_prefixes=sorted(bw16_prefixes) if bw16_prefixes is not None else None,
+            bw16_moe_prefixes=sorted(bw16_moe_prefixes) if bw16_moe_prefixes is not None else None,
             verify_tensor_sha256=bool(config.get("verify_tensor_sha256", False)),
         )
 
@@ -2395,8 +2651,9 @@ class GeoRefineFacetBW16VLLMConfig(QuantizationConfig):
         if any(ex in prefix for ex in self.excluded_substrings):
             return False
         if self.bw16_prefixes is not None:
-            if prefix in self.bw16_prefixes or _normalize_vllm_prefix(prefix) in self.bw16_prefixes:
-                return True
+            for alias in self._expand_prefix_aliases(prefix):
+                if alias in self.bw16_prefixes:
+                    return True
             return False
         # Heuristic fallback when initialized without glc_uni_index.json
         leaf = prefix.rsplit(".", 1)[-1]
@@ -2416,7 +2673,31 @@ class GeoRefineFacetBW16VLLMConfig(QuantizationConfig):
             "out_proj",
         )
 
+    def _is_bw16_moe_layer(self, layer: nn.Module, prefix: str) -> bool:
+        if any(ex in prefix for ex in self.excluded_substrings):
+            return False
+        if self.bw16_moe_prefixes is not None:
+            for alias in self._expand_prefix_aliases(prefix):
+                if alias in self.bw16_moe_prefixes:
+                    return True
+            if not self.bw16_moe_prefixes:
+                # Manifest exists but had no bw16_pack6_moe entries (e.g. dense model)
+                return False
+            return False
+        # Heuristic fallback when initialized without glc_uni_index.json (e.g. safetensors BW16-Pack6)
+        if _is_fused_moe_layer(layer):
+            return True
+        return prefix.endswith((".experts", ".mlp.experts")) or ".mlp.experts." in prefix
+
     def get_quant_method(self, layer: nn.Module, prefix: str) -> QuantizeMethodBase | None:
+        if _is_fused_moe_layer(layer):
+            if self._is_bw16_moe_layer(layer, prefix):
+                return FacetBW16FusedMoEMethod(
+                    self,
+                    prefix=prefix,
+                    moe=getattr(layer, "moe_config", None),
+                )
+            return None
         is_linear = isinstance(layer, nn.Linear) or (
             _VLLMLinearBase is not None and isinstance(layer, _VLLMLinearBase)
         )
@@ -2804,7 +3085,16 @@ def load_facet_glcu_weights_into_vllm_model(
                 bw16_resident_bytes += sum(s.resident_bytes() for s in mod.facet_bw16_slots)
                 _maybe_log_progress()
 
-    with reader.blob_path.open("rb") as fh:
+    shard_handles: dict[Path, Any] = {}
+
+    def _get_shard_fh(shard_p: Path) -> Any:
+        h = shard_handles.get(shard_p)
+        if h is None:
+            h = shard_p.open("rb")
+            shard_handles[shard_p] = h
+        return h
+
+    try:
         # Stream non-BW16 `torch_tensor` weights via `model.load_weights` if present, else direct copy
         has_visual = any(k.startswith(("visual.", "model.visual.")) for k in named_mods)
         has_mtp = any(k.startswith(("mtp.", "model.mtp.")) for k in named_mods)
@@ -2818,7 +3108,9 @@ def load_facet_glcu_weights_into_vllm_model(
                 if (tn.startswith("mtp.") or tn.startswith("model.mtp.")) and not has_mtp:
                     skipped_uninstantiated += 1
                     continue
-                t = reader.decode_torch_tensor(tn, fh=fh)
+                ent = reader.tensors[tn]
+                sfh = _get_shard_fh(reader.shard_path_for(ent))
+                t = reader.decode_torch_tensor(tn, fh=sfh)
                 dense_loaded += 1
                 if cpu_embed_mods and tn.endswith("embed_tokens.weight"):
                     for _em in cpu_embed_mods.values():
@@ -2914,6 +3206,12 @@ def load_facet_glcu_weights_into_vllm_model(
                         break
                 if not bound:
                     skipped_uninstantiated += 1
+    finally:
+        for _sh in shard_handles.values():
+            try:
+                _sh.close()
+            except Exception:
+                pass
 
     # Bind 0-GiB OS-mmap Q8 PLE tables directly from `.glcu` (if present)
     ple_tables_mapped = 0
@@ -2961,77 +3259,126 @@ def load_facet_glcu_weights_into_vllm_model(
             text_cfg = cfg_dict.get("text_config", cfg_dict) if isinstance(cfg_dict, dict) else {}
             resolved_top_k = int(text_cfg.get("num_experts_per_tok", cfg_dict.get("num_experts_per_tok", 8)))
 
-            moe_gu_glcu: dict[int, dict[str, torch.Tensor]] = {}
-            moe_dn_glcu: dict[int, dict[str, torch.Tensor]] = {}
+            moe_layer_names: dict[int, dict[str, str]] = {}
             for mname in sorted(bw16_pack6_moe_names):
                 if "layers." not in mname:
                     continue
                 lidx = int(mname.split("layers.")[1].split(".")[0])
-                decoded_grp = reader.decode_bw16_pack6_group(mname)
                 if ".mlp.experts.gate_up_proj" in mname:
-                    moe_gu_glcu[lidx] = decoded_grp
+                    moe_layer_names.setdefault(lidx, {})["gu"] = mname
                 elif ".mlp.experts.down_proj" in mname:
-                    moe_dn_glcu[lidx] = decoded_grp
+                    moe_layer_names.setdefault(lidx, {})["dn"] = mname
 
-            for lidx in sorted(moe_gu_glcu.keys()):
-                if lidx not in moe_dn_glcu or lidx >= len(layers_list):
-                    continue
-                gu_d = moe_gu_glcu[lidx]
-                dn_d = moe_dn_glcu[lidx]
+            valid_moe_layers = [
+                (lidx, pair["gu"], pair["dn"])
+                for lidx, pair in sorted(moe_layer_names.items())
+                if "gu" in pair and "dn" in pair and lidx < len(layers_list)
+            ]
+
+            def _decode_moe_layer(item: tuple[int, str, str]) -> tuple[int, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+                lidx_i, gu_name, dn_name = item
+                gu_d = reader.decode_bw16_pack6_group(gu_name)
+                dn_d = reader.decode_bw16_pack6_group(dn_name)
+                return lidx_i, gu_d, dn_d
+
+            def _bind_moe_layer(lidx_i: int, gu_d: dict[str, torch.Tensor], dn_d: dict[str, torch.Tensor]) -> None:
+                nonlocal bw16_resident_bytes, moe_layers_bound
                 gu_m = [int(v) for v in gu_d["meta"].tolist()]
                 dn_m = [int(v) for v in dn_d["meta"].tolist()]
-                old_mlp = layers_list[lidx].mlp
+                gu_meta_t = (gu_m[0], gu_m[1], gu_m[2], bool(gu_m[3]), bool(gu_m[4]))
+                dn_meta_t = (dn_m[0], dn_m[1], dn_m[2], bool(dn_m[3]), bool(dn_m[4]))
+                old_mlp = layers_list[lidx_i].mlp
+                experts_mod = getattr(old_mlp, "experts", None)
+                experts_qm = getattr(experts_mod, "quant_method", None) if experts_mod is not None else None
+                if experts_qm is not None and hasattr(experts_qm, "bind_packed_experts"):
+                    bw16_resident_bytes += int(
+                        experts_qm.bind_packed_experts(
+                            experts_mod,
+                            gu_d,
+                            gu_meta_t,
+                            dn_d,
+                            dn_meta_t,
+                            top_k=resolved_top_k,
+                            device=target_dev,
+                            scales_f16=use_scales_f16,
+                        )
+                    )
+                    moe_layers_bound += 1
+                    return
                 new_mlp = FacetBW16MoE(
                     gate=getattr(old_mlp, "gate"),
                     shared_expert=getattr(old_mlp, "shared_expert", None),
                     shared_expert_gate=getattr(old_mlp, "shared_expert_gate", None),
                     gu_packed=gu_d,
-                    gu_meta=(gu_m[0], gu_m[1], gu_m[2], bool(gu_m[3]), bool(gu_m[4])),
+                    gu_meta=gu_meta_t,
                     dn_packed=dn_d,
-                    dn_meta=(dn_m[0], dn_m[1], dn_m[2], bool(dn_m[3]), bool(dn_m[4])),
+                    dn_meta=dn_meta_t,
                     top_k=resolved_top_k,
                     device=target_dev,
                     scales_f16=use_scales_f16,
                 )
-                layers_list[lidx].mlp = new_mlp
+                layers_list[lidx_i].mlp = new_mlp
                 bw16_resident_bytes += new_mlp.resident_bytes()
                 moe_layers_bound += 1
 
-        for lname in sorted(bw16_pack6_linear_names):
-            parts = reader.decode_bw16_pack6_group(lname)
-            meta_vals = [int(v) for v in parts["meta"].tolist()] if "meta" in parts else []
-            fwht64 = bool(meta_vals[2]) if len(meta_vals) > 2 else False
-            fwht64_seq = bool(meta_vals[4]) if len(meta_vals) > 4 else False
-            mod_prefix = _strip_weight_suffix(lname)
-            target_mod_name = None
-            for cand in _normalize_safetensors_key_candidates(mod_prefix):
-                if cand in named_mods:
-                    target_mod_name = cand
-                    break
-            if target_mod_name is None:
-                continue
-            parent_name, _, leaf_name = target_mod_name.rpartition(".")
-            parent_mod = named_mods[parent_name] if parent_name else model
-            old_lin = getattr(parent_mod, leaf_name)
-            new_lin = FacetBW16Linear(
-                parts["p0"],
-                parts["p1"],
-                parts["p2"],
-                group_scale=parts.get("group_scale"),
-                row_scale=parts.get("row_scale"),
-                cid=parts.get("cid"),
-                esc_row_ptr=parts.get("esc_row_ptr"),
-                esc_col=parts.get("esc_col"),
-                esc_z=parts.get("esc_z"),
-                bias=getattr(old_lin, "bias", None),
-                fwht64=fwht64,
-                fwht64_sequency=fwht64_seq,
-                device=target_dev,
-                scales_f16=use_scales_f16,
-            )
-            setattr(parent_mod, leaf_name, new_lin)
-            bw16_resident_bytes += new_lin.resident_bytes()
-            bw16_loaded += 1
+            if n_workers > 1 and len(valid_moe_layers) > 1:
+                with ThreadPoolExecutor(max_workers=min(n_workers, len(valid_moe_layers))) as ex:
+                    for lidx_i, gu_d, dn_d in ex.map(_decode_moe_layer, valid_moe_layers):
+                        _bind_moe_layer(lidx_i, gu_d, dn_d)
+            else:
+                for item in valid_moe_layers:
+                    lidx_i, gu_d, dn_d = _decode_moe_layer(item)
+                    _bind_moe_layer(lidx_i, gu_d, dn_d)
+
+        sorted_pack6_linears = sorted(bw16_pack6_linear_names)
+        if sorted_pack6_linears:
+            def _decode_pack6_lin(lname_i: str) -> tuple[str, dict[str, torch.Tensor]]:
+                return lname_i, reader.decode_bw16_pack6_group(lname_i)
+
+            def _bind_pack6_lin(lname_i: str, parts: dict[str, torch.Tensor]) -> None:
+                nonlocal bw16_resident_bytes, bw16_loaded
+                meta_vals = [int(v) for v in parts["meta"].tolist()] if "meta" in parts else []
+                fwht64 = bool(meta_vals[2]) if len(meta_vals) > 2 else False
+                fwht64_seq = bool(meta_vals[4]) if len(meta_vals) > 4 else False
+                mod_prefix = _strip_weight_suffix(lname_i)
+                target_mod_name = None
+                for cand in _normalize_safetensors_key_candidates(mod_prefix):
+                    if cand in named_mods:
+                        target_mod_name = cand
+                        break
+                if target_mod_name is None:
+                    return
+                parent_name, _, leaf_name = target_mod_name.rpartition(".")
+                parent_mod = named_mods[parent_name] if parent_name else model
+                old_lin = getattr(parent_mod, leaf_name)
+                new_lin = FacetBW16Linear(
+                    parts["p0"],
+                    parts["p1"],
+                    parts["p2"],
+                    group_scale=parts.get("group_scale"),
+                    row_scale=parts.get("row_scale"),
+                    cid=parts.get("cid"),
+                    esc_row_ptr=parts.get("esc_row_ptr"),
+                    esc_col=parts.get("esc_col"),
+                    esc_z=parts.get("esc_z"),
+                    bias=getattr(old_lin, "bias", None),
+                    fwht64=fwht64,
+                    fwht64_sequency=fwht64_seq,
+                    device=target_dev,
+                    scales_f16=use_scales_f16,
+                )
+                setattr(parent_mod, leaf_name, new_lin)
+                bw16_resident_bytes += new_lin.resident_bytes()
+                bw16_loaded += 1
+
+            if n_workers > 1 and len(sorted_pack6_linears) > 1:
+                with ThreadPoolExecutor(max_workers=min(n_workers, len(sorted_pack6_linears))) as ex:
+                    for lname_i, parts in ex.map(_decode_pack6_lin, sorted_pack6_linears):
+                        _bind_pack6_lin(lname_i, parts)
+            else:
+                for lname_i in sorted_pack6_linears:
+                    _, parts = _decode_pack6_lin(lname_i)
+                    _bind_pack6_lin(lname_i, parts)
 
     return {
         "schema": "georefine.vllm_facet_glcu_load_receipt.v1",
@@ -3132,6 +3479,20 @@ class GeoRefineFacetGLCUModelLoader(BaseModelLoader):
             )
 
     def create_model(self, vllm_config: Any, model_config: Any, prefix: str = "") -> nn.Module:
+        # Ensure vLLM 0.36+ never falls back to UnquantizedFusedMoEMethod when `--load-format georefine_facet`
+        # is used without an explicit `--quantization georefine_facet_bw16` flag.
+        if vllm_config is not None and getattr(vllm_config, "quant_config", None) is None:
+            ref = self._extract_model_ref(model_config)
+            idx_path = Path(ref) / GLC_UNI_INDEX_FILENAME if ref and Path(ref).is_dir() else None
+            if idx_path is not None and idx_path.is_file():
+                try:
+                    manifest = json.loads(idx_path.read_text(encoding="utf-8"))
+                    vllm_config.quant_config = GeoRefineFacetBW16VLLMConfig.from_config(manifest)
+                except Exception:
+                    vllm_config.quant_config = GeoRefineFacetBW16VLLMConfig()
+            else:
+                vllm_config.quant_config = GeoRefineFacetBW16VLLMConfig()
+
         use_cpu_embed = _env_flag("GEOREFINE_FACET_CPU_EMBED")
         use_int8_lm_head = _env_flag("GEOREFINE_FACET_INT8_LM_HEAD")
         use_quant_lm_head = _get_lm_head_quant_mode() != "none"
@@ -3270,6 +3631,7 @@ __all__ = [
     "GLC_UNI_INDEX_FILENAME",
     "GLC_UNI_MAGIC",
     "GLCUniArchiveReader",
+    "FacetBW16FusedMoEMethod",
     "FacetBW16HuffLinearMethod",
     "FacetBW16HuffSlot",
     "FacetQuantizedLMHeadMethod",

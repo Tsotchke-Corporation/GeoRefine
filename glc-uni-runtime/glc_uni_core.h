@@ -70,6 +70,7 @@ typedef struct GlcuKvPageDesc {
 #define GLC_UNI_ERR_CORRUPT_STREAM -3
 #define GLC_UNI_ERR_PALETTE_FULL   -4
 #define GLC_UNI_ERR_OOM            -5
+#define GLC_UNI_ERR_INTERNAL       -6
 
 /* Mixed ternary v1: layout 0 flat tiles, 1 down 64x128 tiles, 2 uniform
  * unrestricted groups. Offsets are in bytes. Validate once before execution. */
