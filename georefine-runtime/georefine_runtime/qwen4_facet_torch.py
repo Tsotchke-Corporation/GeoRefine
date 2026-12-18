@@ -1279,50 +1279,74 @@ class FacetBW16MoE(nn.Module):
         scores_f32 = topk_scores.float().reshape(M, top_k)
         inds_2d = topk_inds.reshape(M, top_k)
 
-        # Fused Triton JIT batched MoE path on CUDA (CUDA-Graph safe: zero CPU sync, zero HBM weight materialization)
+        # Fused Triton JIT batched MoE path on CUDA (CUDA-Graph safe: zero CPU sync, zero HBM weight materialization).
+        # Handles both decode (M=1..16) and long prefills (M>16) via bounded token chunks so prefill never
+        # falls back to dense HBM weight unpacking while keeping peak scratch VRAM <4 MiB on 48 GB GPUs.
         if (
             TRITON_AVAILABLE
             and dev.type == "cuda"
             and not _env_flag("GEOREFINE_FACET_DISABLE_TRITON")
-            and 0 < M <= 16
+            and M > 0
             and (self._gu_K % 64 == 0)
             and (self._dn_K % 64 == 0)
         ):
             h_mat = self._h64_mat
             if (self._gu_fwht or self._dn_fwht) and (h_mat is None or h_mat.device != dev):
                 h_mat = hadamard_64_sylvester(str(dev), torch.float32)
-            x_gu_in = apply_block64_mat(x_2d.float(), h_mat) if (self._gu_fwht and h_mat is not None) else x_2d.float()
-            gu_out = triton_bw16_pack6_moe_gemv(
-                x_gu_in,
-                inds_2d,
-                self.gu_p0,
-                self.gu_p1,
-                self.gu_p2,
-                self.gu_scale,
-                self.gu_rptr,
-                self.gu_eoff_t,
-                self.gu_ecol,
-                self.gu_ez,
-                x_per_pair=False,
-                has_esc=self._gu_has_esc,
-            )
-            h = (F.silu(gu_out[..., :half_n]) * gu_out[..., half_n:]).reshape(M * top_k, half_n)
-            h_dn_in = apply_block64_mat(h, h_mat) if (self._dn_fwht and h_mat is not None) else h
-            dn_out = triton_bw16_pack6_moe_gemv(
-                h_dn_in,
-                inds_2d,
-                self.dn_p0,
-                self.dn_p1,
-                self.dn_p2,
-                self.dn_scale,
-                self.dn_rptr,
-                self.dn_eoff_t,
-                self.dn_ecol,
-                self.dn_ez,
-                x_per_pair=True,
-                has_esc=self._dn_has_esc,
-            )
-            y = (dn_out * scores_f32.unsqueeze(-1)).sum(dim=1)
+            try:
+                triton_chunk = max(1, int(os.environ.get("GEOREFINE_FACET_TRITON_PREFILL_CHUNK", "64")))
+            except ValueError:
+                triton_chunk = 64
+
+            def _run_triton_chunk(
+                x_c: torch.Tensor, s_c: torch.Tensor, i_c: torch.Tensor
+            ) -> torch.Tensor:
+                m_c = int(x_c.shape[0])
+                x_gu_in = apply_block64_mat(x_c.float(), h_mat) if (self._gu_fwht and h_mat is not None) else x_c.float()
+                gu_out = triton_bw16_pack6_moe_gemv(
+                    x_gu_in,
+                    i_c,
+                    self.gu_p0,
+                    self.gu_p1,
+                    self.gu_p2,
+                    self.gu_scale,
+                    self.gu_rptr,
+                    self.gu_eoff_t,
+                    self.gu_ecol,
+                    self.gu_ez,
+                    x_per_pair=False,
+                    has_esc=self._gu_has_esc,
+                )
+                h = (F.silu(gu_out[..., :half_n]) * gu_out[..., half_n:]).reshape(m_c * top_k, half_n)
+                h_dn_in = apply_block64_mat(h, h_mat) if (self._dn_fwht and h_mat is not None) else h
+                dn_out = triton_bw16_pack6_moe_gemv(
+                    h_dn_in,
+                    i_c,
+                    self.dn_p0,
+                    self.dn_p1,
+                    self.dn_p2,
+                    self.dn_scale,
+                    self.dn_rptr,
+                    self.dn_eoff_t,
+                    self.dn_ecol,
+                    self.dn_ez,
+                    x_per_pair=True,
+                    has_esc=self._dn_has_esc,
+                )
+                return (dn_out * s_c.unsqueeze(-1)).sum(dim=1)
+
+            if M <= triton_chunk:
+                y = _run_triton_chunk(x_2d, scores_f32, inds_2d)
+            else:
+                y_parts = [
+                    _run_triton_chunk(
+                        x_2d[s0 : min(s0 + triton_chunk, M)],
+                        scores_f32[s0 : min(s0 + triton_chunk, M)],
+                        inds_2d[s0 : min(s0 + triton_chunk, M)],
+                    )
+                    for s0 in range(0, M, triton_chunk)
+                ]
+                y = torch.cat(y_parts, dim=0)
         else:
             y = self._forward_batched_zero_sync(x_2d, scores_f32, inds_2d)
 
@@ -1677,7 +1701,23 @@ def load_facet_safetensors_weights_into_model(
             skipped_uninstantiated += 1
 
     shard_items = sorted(by_shard.items())
-    n_workers = max(1, min(8, int(os.environ.get("GEOREFINE_FACET_LOAD_WORKERS", str(min(8, os.cpu_count() or 4))))))
+    cpu_n = os.cpu_count() or 8
+    avail_gib = 128.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
+            for _line in _mf:
+                if _line.startswith("MemAvailable:"):
+                    avail_gib = int(_line.split()[1]) / (1024.0 * 1024.0)
+                    break
+    except OSError:
+        pass
+    ram_cap = max(2, int(avail_gib // 12.0))
+    default_workers = max(1, min(16, ram_cap, max(4, cpu_n // 2)))
+    raw_workers = os.environ.get("GEOREFINE_FACET_LOAD_WORKERS", "").strip()
+    try:
+        n_workers = max(1, min(32, int(raw_workers))) if raw_workers else default_workers
+    except ValueError:
+        n_workers = default_workers
     if n_workers > 1 and len(shard_items) > 1:
         with ThreadPoolExecutor(max_workers=min(n_workers, len(shard_items))) as ex:
             for loaded_list, skipped in ex.map(_read_shard_tensors, shard_items):

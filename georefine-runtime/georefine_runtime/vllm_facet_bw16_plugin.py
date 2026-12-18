@@ -3057,7 +3057,24 @@ def load_facet_glcu_weights_into_vllm_model(
     import time as _time
     from concurrent.futures import ThreadPoolExecutor
 
-    n_workers = max(1, min(8, int(os.environ.get("GEOREFINE_FACET_LOAD_WORKERS", "8"))))
+    # Scale worker count safely with both CPU cores and available host RAM (~12 GiB per concurrent MoE layer decode)
+    _cpu_n = os.cpu_count() or 8
+    _avail_gib = 128.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
+            for _line in _mf:
+                if _line.startswith("MemAvailable:"):
+                    _avail_gib = int(_line.split()[1]) / (1024.0 * 1024.0)
+                    break
+    except OSError:
+        pass
+    _ram_cap = max(2, int(_avail_gib // 12.0))
+    _default_workers = max(1, min(16, _ram_cap, max(4, _cpu_n // 2)))
+    _raw_workers = os.environ.get("GEOREFINE_FACET_LOAD_WORKERS", "").strip()
+    try:
+        n_workers = max(1, min(32, int(_raw_workers))) if _raw_workers else _default_workers
+    except ValueError:
+        n_workers = _default_workers
     _t_load0 = _time.monotonic()
     _total_bw16 = sum(len(v) for v in bw16_groups.values())
     _next_log = 50
@@ -3374,9 +3391,25 @@ def load_facet_glcu_weights_into_vllm_model(
                 moe_layers_bound += 1
 
             if n_workers > 1 and len(valid_moe_layers) > 1:
-                with ThreadPoolExecutor(max_workers=min(n_workers, len(valid_moe_layers))) as ex:
-                    for lidx_i, gu_d, dn_d in ex.map(_decode_moe_layer, valid_moe_layers):
-                        _bind_moe_layer(lidx_i, gu_d, dn_d)
+                from concurrent.futures import FIRST_COMPLETED, wait as _wait_futures
+
+                _max_inflight = min(n_workers, len(valid_moe_layers))
+                _pending: set[Any] = set()
+                _it = iter(valid_moe_layers)
+                with ThreadPoolExecutor(max_workers=_max_inflight) as ex:
+                    for _ in range(_max_inflight):
+                        _nxt = next(_it, None)
+                        if _nxt is not None:
+                            _pending.add(ex.submit(_decode_moe_layer, _nxt))
+                    while _pending:
+                        _done, _pending = _wait_futures(_pending, return_when=FIRST_COMPLETED)
+                        for _fut in _done:
+                            lidx_i, gu_d, dn_d = _fut.result()
+                            _bind_moe_layer(lidx_i, gu_d, dn_d)
+                            del gu_d, dn_d
+                            _nxt = next(_it, None)
+                            if _nxt is not None:
+                                _pending.add(ex.submit(_decode_moe_layer, _nxt))
             else:
                 for item in valid_moe_layers:
                     lidx_i, gu_d, dn_d = _decode_moe_layer(item)

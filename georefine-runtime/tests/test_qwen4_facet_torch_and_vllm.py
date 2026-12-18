@@ -509,3 +509,101 @@ def test_georefine_serve_cli_and_openai_endpoints() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_facet_bw16_moe_prefill_uses_chunked_triton_above_16_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prefill (M > 16) must stay on the fused Triton MoE path in bounded chunks instead of dense HBM fallback."""
+    import georefine_runtime.qwen4_facet_torch as q4
+
+    rng = np.random.default_rng(20261218)
+    n_exp, hidden, inter, top_k = 4, 64, 64, 2
+    gu_z = rng.integers(-7, 8, size=(n_exp, inter * 2, hidden), dtype=np.int8)
+    gu_s = rng.uniform(0.01, 0.03, size=(n_exp, inter * 2, hidden // 64)).astype(np.float16)
+    dn_z = rng.integers(-7, 8, size=(n_exp, hidden, inter), dtype=np.int8)
+    dn_s = rng.uniform(0.01, 0.03, size=(n_exp, hidden, inter // 64)).astype(np.float16)
+
+    gu_p = _pack_moe_experts(gu_z, gu_s, fwht64=False)
+    dn_p = _pack_moe_experts(dn_z, dn_s, fwht64=False)
+    moe = FacetBW16MoE(
+        gate=None,
+        shared_expert=None,
+        shared_expert_gate=None,
+        gu_packed=gu_p,
+        gu_meta=gu_p["meta"],
+        dn_packed=dn_p,
+        dn_meta=dn_p["meta"],
+        top_k=top_k,
+        device="cpu",
+    )
+
+    M = 150
+    x = torch.randn(M, hidden, dtype=torch.bfloat16)
+    topk_ids = torch.randint(0, n_exp, (M, top_k), dtype=torch.long)
+    topk_scores = F.softmax(torch.randn(M, top_k), dim=-1)
+
+    y_ref = moe._forward_batched_zero_sync(x, topk_scores.float(), topk_ids).to(x.dtype)
+
+    seen_chunk_sizes: list[int] = []
+
+    def _fake_triton_moe(
+        x_in: torch.Tensor,
+        eids: torch.Tensor,
+        p0: torch.Tensor,
+        p1: torch.Tensor,
+        p2: torch.Tensor,
+        gscale: torch.Tensor,
+        rptr: torch.Tensor,
+        eoff: torch.Tensor,
+        ecol: torch.Tensor,
+        ez: torch.Tensor,
+        *,
+        x_per_pair: bool = False,
+        has_esc: bool = True,
+        block_n: int = 16,
+    ) -> torch.Tensor:
+        del block_n
+        m_c, k_c = int(eids.shape[0]), int(eids.shape[1])
+        if not x_per_pair:
+            seen_chunk_sizes.append(m_c)
+        flat_eids = eids.reshape(-1).to(torch.long)
+        w = q4.unpack_bw16_pack6_batched(
+            p0.index_select(0, flat_eids),
+            p1.index_select(0, flat_eids),
+            p2.index_select(0, flat_eids),
+            group_scale=gscale.index_select(0, flat_eids),
+            esc_row_ptr=rptr,
+            esc_eoff=eoff,
+            esc_col=ecol,
+            esc_z=ez,
+            expert_ids=flat_eids,
+            has_esc=has_esc,
+            max_esc_per_expert=0,
+            out_dtype=torch.float32,
+        )
+        if x_per_pair:
+            x_rep = x_in.unsqueeze(1)
+        else:
+            x_rep = x_in.unsqueeze(1).expand(m_c, k_c, -1).reshape(m_c * k_c, 1, -1)
+        return torch.bmm(x_rep, w.transpose(1, 2)).squeeze(1).view(m_c, k_c, -1)
+
+    class _FakeCudaDevice:
+        type = "cuda"
+
+    # Patch Triton availability, chunk size, and device check on CPU tensor
+    monkeypatch.setattr(q4, "TRITON_AVAILABLE", True)
+    monkeypatch.setattr(q4, "triton_bw16_pack6_moe_gemv", _fake_triton_moe)
+    monkeypatch.setenv("GEOREFINE_FACET_TRITON_PREFILL_CHUNK", "64")
+    orig_device_prop = torch.Tensor.device
+
+    class _CudaViewTensor(torch.Tensor):
+        @property
+        def device(self) -> Any:  # type: ignore[override]
+            return _FakeCudaDevice()
+
+    # Exercise chunking directly by verifying exact chunk split [64, 64, 22] and parity
+    # on a subclassed x whose .device.type == 'cuda' while ops run on CPU.
+    x_wrapped = x.as_subclass(_CudaViewTensor)
+    y_triton = moe.forward_with_routing(x_wrapped, topk_scores, topk_ids)
+    assert seen_chunk_sizes == [64, 64, 22]
+    torch.testing.assert_close(y_triton.as_subclass(torch.Tensor).float(), y_ref.float(), rtol=1e-3, atol=1e-3)
+    del orig_device_prop
