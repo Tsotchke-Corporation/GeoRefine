@@ -1702,10 +1702,20 @@ def load_facet_safetensors_weights_into_model(
 
     shard_items = sorted(by_shard.items())
     cpu_n = os.cpu_count() or 8
-    default_workers = min(32, max(8, cpu_n // 2))
+    avail_gib = 128.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
+            for _line in _mf:
+                if _line.startswith("MemAvailable:"):
+                    avail_gib = int(_line.split()[1]) / (1024.0 * 1024.0)
+                    break
+    except OSError:
+        pass
+    ram_cap = max(2, int(avail_gib // 12.0))
+    default_workers = max(1, min(16, ram_cap, max(4, cpu_n // 2)))
     raw_workers = os.environ.get("GEOREFINE_FACET_LOAD_WORKERS", "").strip()
     try:
-        n_workers = max(1, min(64, int(raw_workers))) if raw_workers else default_workers
+        n_workers = max(1, min(32, int(raw_workers))) if raw_workers else default_workers
     except ValueError:
         n_workers = default_workers
     if n_workers > 1 and len(shard_items) > 1:
