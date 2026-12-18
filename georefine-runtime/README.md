@@ -18,6 +18,12 @@ Unified native lossless codec runtime for **Selenite-Clear (`georefine_clear_e4m
 ```bash
 pip install georefine-runtime
 vllm serve /path/to/model --quantization georefine_facet_bw16 --load-format georefine_facet_glcu
+
+# 48 GB GPUs (e.g. RTX PRO 5000 48 GB — bounds KV cache to avoid auto-sizing OOM):
+vllm serve /path/to/model \
+  --quantization georefine_facet_bw16 --load-format georefine_facet_glcu \
+  --enforce-eager --max-model-len 4096 --max-num-seqs 1 --kv-cache-memory-bytes 1G
+
 # or bit-exact E4M8 Clear:
 vllm serve /path/to/model --quantization georefine_clear_e4m8
 ```

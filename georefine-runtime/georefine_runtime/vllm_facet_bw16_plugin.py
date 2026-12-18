@@ -3057,7 +3057,13 @@ def load_facet_glcu_weights_into_vllm_model(
     import time as _time
     from concurrent.futures import ThreadPoolExecutor
 
-    n_workers = max(1, min(8, int(os.environ.get("GEOREFINE_FACET_LOAD_WORKERS", "8"))))
+    _cpu_n = os.cpu_count() or 8
+    _default_workers = min(32, max(8, _cpu_n // 2))
+    _raw_workers = os.environ.get("GEOREFINE_FACET_LOAD_WORKERS", "").strip()
+    try:
+        n_workers = max(1, min(64, int(_raw_workers))) if _raw_workers else _default_workers
+    except ValueError:
+        n_workers = _default_workers
     _t_load0 = _time.monotonic()
     _total_bw16 = sum(len(v) for v in bw16_groups.values())
     _next_log = 50
