@@ -442,3 +442,79 @@ def test_serve_cli_uses_inference_mode() -> None:
     res = eng.generate("hello", max_tokens=4)
     assert observed["inference_mode"] is True
     assert res["text"] == "ok"
+
+
+# ---------------------------------------------------------------------------
+# PR #20: Vision Pack6 linear meta[4] (n_escapes) + vLLM visual.* alias
+# ---------------------------------------------------------------------------
+def test_vision_pack6_linear_meta4_and_vllm_visual_binding(tmp_path: Path) -> None:
+    from georefine_runtime.qwen4_facet_torch import (
+        FacetBW16Linear,
+        _normalize_safetensors_key_candidates,
+        parse_bw16_pack6_linear_meta,
+    )
+
+    # 1. Legacy 5-int meta=[N, K, fwht64, has_gsr64, n_escapes] must NOT flip fwht64_sequency=True
+    assert parse_bw16_pack6_linear_meta([1152, 1152, 1, 1, 31283]) == (True, False)
+    assert parse_bw16_pack6_linear_meta([1152, 4304, 0, 0, 176429]) == (False, False)
+    # 6-int meta=[N, K, fwht64, has_gsr64, n_escapes, fwht64_sequency] honors meta[5]
+    assert parse_bw16_pack6_linear_meta([1152, 1152, 1, 1, 31283, 1]) == (True, True)
+    assert parse_bw16_pack6_linear_meta([1152, 1152, 1, 1, 31283, 0]) == (True, False)
+
+    # 2. Key normalization maps model.visual.* <-> visual.*
+    assert "visual.blocks.0.attn.proj" in _normalize_safetensors_key_candidates("model.visual.blocks.0.attn.proj")
+    assert "model.visual.blocks.0.attn.proj" in _normalize_safetensors_key_candidates("visual.blocks.0.attn.proj")
+
+    # 3. End-to-end safetensors + GLCU binding into a vLLM-style `visual.blocks.0.attn.proj` module
+    rng = np.random.default_rng(2026)
+    N, K = 64, 128
+    z = rng.integers(-15, 16, size=(N, K), dtype=np.int8)
+    z[0, 3] = 44  # force nonzero n_escapes
+    z[5, 70] = -52
+    sc = rng.uniform(0.005, 0.02, size=(N, K // 64)).astype(np.float16)
+    packed = pack_bw16_pack6_torch(z, sc, fwht64=True, fwht64_sequency=False)
+    # Simulate shipped 5-int legacy meta: [N, K, fwht64=1, has_gsr64=1, n_escapes=31283]
+    packed["meta"] = torch.tensor([N, K, 1, 1, 31283], dtype=torch.int64)
+
+    sf_dir = tmp_path / "vis_sf"
+    sf_dir.mkdir()
+    tensors = {f"model.visual.blocks.0.attn.proj.weight.{k}": v for k, v in packed.items()}
+    save_file(tensors, str(sf_dir / "model-00001-of-00001.safetensors"))
+    (sf_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in tensors}}),
+        encoding="utf-8",
+    )
+    (sf_dir / "config.json").write_text(json.dumps({}), encoding="utf-8")
+
+    glcu_dir = tmp_path / "vis_glcu"
+    pack_qwen4_facet_to_glcu(sf_dir, glcu_dir, z_coder="bw16_huff")
+
+    class _ToyVLLMVisualModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visual = nn.Module()
+            blk = nn.Module()
+            blk.attn = nn.Module()
+            blk.attn.proj = nn.Linear(K, N, bias=False, dtype=torch.bfloat16)
+            self.visual.blocks = nn.ModuleList([blk])
+
+    m_sf = _ToyVLLMVisualModel()
+    m_glcu = _ToyVLLMVisualModel()
+    _, rec_sf = load_facet_model(sf_dir, model=m_sf, device="cpu")
+    rec_glcu = load_facet_glcu_weights_into_vllm_model(m_glcu, glcu_dir, device="cpu")
+
+    assert rec_sf["linear_layers_bound"] == 1
+    assert rec_glcu["bw16_loaded"] == 1
+
+    for label, mod in (("sf", m_sf.visual.blocks[0].attn.proj), ("glcu", m_glcu.visual.blocks[0].attn.proj)):
+        assert isinstance(mod, FacetBW16Linear), f"{label} did not bind visual.blocks.0.attn.proj"
+        assert mod.fwht64 is True
+        assert mod.fwht64_sequency is False
+
+    # Verify exact Sylvester FWHT-64 parity (not scrambled sequency H_ip)
+    x = torch.randn(2, K, dtype=torch.bfloat16)
+    h_syl = hadamard_64_sylvester("cpu", torch.float32)
+    w_ref = _reference_bw16_weight(z, sc)
+    y_ref = F.linear(apply_block64_mat(x.float(), h_syl), w_ref).to(torch.bfloat16)
+    torch.testing.assert_close(m_sf.visual.blocks[0].attn.proj(x).float(), y_ref.float(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(m_glcu.visual.blocks[0].attn.proj(x).float(), y_ref.float(), rtol=1e-3, atol=1e-3)

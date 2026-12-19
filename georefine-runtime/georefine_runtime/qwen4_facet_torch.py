@@ -369,8 +369,25 @@ def pack_bw16_pack6_torch(
         )
         out["cid"] = torch.from_numpy(np.array(cid_np, dtype=np.uint8, copy=True))
 
-    out["meta"] = torch.tensor([N, K, int(bool(fwht64)), has_gsr64, int(bool(fwht64_sequency))], dtype=torch.int64)
+    n_escapes = int(esc_row_ptr[-1])
+    out["meta"] = torch.tensor(
+        [N, K, int(bool(fwht64)), has_gsr64, n_escapes, int(bool(fwht64_sequency))],
+        dtype=torch.int64,
+    )
     return out
+
+
+def parse_bw16_pack6_linear_meta(meta_vals: list[int] | tuple[int, ...]) -> tuple[bool, bool]:
+    """Return `(fwht64, fwht64_sequency)` from a 2D BW16-Pack6 linear `meta` tensor.
+
+    Shipped checkpoints store 5-int `[N, K, fwht64, has_gsr64, n_escapes]`, where
+    `meta[4]` is the escape count (not a boolean sequency flag). New 6-int
+    `[N, K, fwht64, has_gsr64, n_escapes, fwht64_sequency]` stores the optional
+    sequency-ordered BiIP flag at `meta[5]`.
+    """
+    fwht64 = bool(meta_vals[2]) if len(meta_vals) > 2 else False
+    fwht64_seq = bool(meta_vals[5]) if len(meta_vals) > 5 else False
+    return fwht64, fwht64_seq
 
 
 def pack_bw16_pack6_moe_torch(
@@ -1452,6 +1469,14 @@ def _normalize_safetensors_key_candidates(k: str) -> tuple[str, ...]:
         cands.append("language_model.lm_head.weight")
     elif k == "language_model.lm_head.weight":
         cands.append("lm_head.weight")
+    elif k.startswith("model.visual."):
+        cands.append("visual." + k[len("model.visual.") :])
+    elif k.startswith("visual."):
+        cands.append("model." + k)
+    elif k == "model.visual":
+        cands.append("visual")
+    elif k == "visual":
+        cands.append("model.visual")
     return tuple(dict.fromkeys(cands))
 
 
@@ -1742,8 +1767,7 @@ def load_facet_safetensors_weights_into_model(
         if not ("p0" in parts and "p1" in parts and "p2" in parts):
             continue
         meta_vals = [int(v) for v in parts["meta"].tolist()] if "meta" in parts else []
-        fwht64 = bool(meta_vals[2]) if len(meta_vals) > 2 else False
-        fwht64_seq = bool(meta_vals[4]) if len(meta_vals) > 4 else False
+        fwht64, fwht64_seq = parse_bw16_pack6_linear_meta(meta_vals)
         mod_prefix = base[:-len(".weight")] if base.endswith(".weight") else base
         target_mod_name = None
         for cand in _normalize_safetensors_key_candidates(mod_prefix):
